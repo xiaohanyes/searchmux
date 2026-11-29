@@ -42,10 +42,8 @@ jobs:
           uv run pytest -v
 
       - name: Build single-file binary & skill archive
-        run: |
-          uv run --with pyinstaller --with certifi python scripts/build_binary.py \
-            --package-dir release-artifacts \
-            --asset-name ${{ matrix.asset_name }}
+        shell: bash
+        run: uv run --with pyinstaller --with certifi python scripts/build_binary.py --package-dir release-artifacts --asset-name ${{ matrix.asset_name }}
 
       - name: Smoke test standalone binary
         shell: bash
