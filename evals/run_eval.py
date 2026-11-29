@@ -234,6 +234,12 @@ def render_markdown(meta: dict[str, Any], summaries: list[dict[str, Any]]) -> st
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="Run 40-query evaluation benchmark against `searchmux`.")
     parser.add_argument("--queries", type=Path, default=DEFAULT_QUERIES, help="Path to queries.jsonl.")
     parser.add_argument("--providers", default="auto", help="Comma-separated providers (e.g. deepseek,yuanbao,anysearch,tavily) or 'auto'.")

@@ -150,6 +150,7 @@ def test_eval_dataset_has_40_balanced_cases_and_dry_run_works() -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0
