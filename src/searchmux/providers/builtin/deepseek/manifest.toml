@@ -1,0 +1,53 @@
+id = "deepseek"
+display_name = "DeepSeek Search"
+capabilities = ["search", "fetch"]
+corpus = "general"
+ops = []
+region = "cn"
+base_url = "https://api.deepseek.com"
+probe_path = "/v1/tools/search"
+priority = 40
+
+[auth]
+modes = ["keyed"]
+default = "keyed"
+prefer_free = false
+type = "bearer"
+
+[quota]
+anonymous = ""
+account = ""
+consume_order = "paid_first"
+
+[timeouts]
+search = 8.0
+fetch = 12.0
+op = 12.0
+
+[limits]
+max_results = 50
+max_query_chars = 128
+max_url_chars = 8192
+
+[safety]
+sensitive_error_statuses = []
+
+[pricing]
+currency = "CNY"
+unit = "request"
+anonymous_free = false
+
+[pricing.search]
+base = 0.005
+included = 50
+per_result = 0.0
+per_page = 0.0
+per_token = 0.0
+quality_multipliers = { fast = 1.0, balanced = 1.0, deep = 1.0 }
+
+[pricing.fetch]
+base = 0.0
+included = 0
+per_result = 0.0
+per_page = 0.005
+per_token = 0.0

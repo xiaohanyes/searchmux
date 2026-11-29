@@ -1,0 +1,47 @@
+id = "yuanbao"
+display_name = "Tencent Yuanbao Search (元宝搜索)"
+capabilities = ["search"]
+corpus = "general"
+ops = []
+region = "cn"
+base_url = "https://api.wsa.cloud.tencent.com"
+probe_path = "/SearchPro"
+priority = 35
+
+[auth]
+modes = ["keyed"]
+default = "keyed"
+prefer_free = false
+type = "bearer"
+
+[quota]
+anonymous = ""
+account = "2000/month"
+consume_order = "free_first"
+
+[timeouts]
+search = 10.0
+fetch = 10.0
+op = 10.0
+
+[limits]
+max_results = 50
+max_query_chars = 0
+max_url_chars = 0
+
+[safety]
+sensitive_error_statuses = []
+
+[pricing]
+currency = "CNY"
+unit = "request"
+anonymous_free = false
+
+[pricing.search]
+# 2,000 calls/month free tier (free_first); Standard edition ¥20/1k (¥0.02/call) supports Cnt/Mode/Industry
+base = 0.02
+included = 50
+per_result = 0.0
+per_page = 0.0
+per_token = 0.0
+quality_multipliers = { fast = 1.0, balanced = 1.0, deep = 1.0 }

@@ -1,0 +1,1481 @@
+"""Core routing engine: pin (-p P), explicit chain (-p P1,P2), auto chain, failover, and opt-in fanout."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import time
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+from searchmux.core.config import AppConfig
+from searchmux.core.http import HttpClientFactory, TimeBudget
+from searchmux.core.models import (
+    AttemptRecord,
+    CostInfo,
+    ErrorKind,
+    ExitCode,
+    FetchItem,
+    FetchRequest,
+    FetchResponse,
+    InputError,
+    OpRequest,
+    OpResponse,
+    PaidNotAllowedError,
+    ProviderError,
+    SearchItem,
+    SearchRequest,
+    SearchResponse,
+)
+from searchmux.core.pricing import check_paid_allowed, convert_currency, estimate_cost, parse_quota
+from searchmux.core.security import check_fetch_url
+from searchmux.core.store import StateStore
+from searchmux.providers.base import BaseAdapter
+from searchmux.providers.registry import ProviderRegistry
+
+
+def _fetch_cache_key(url: str, provider_opts: dict[str, str] | None) -> str:
+    """Build deterministic fetch cache key incorporating provider_opts (e.g. Context7 query/offset)."""
+    if not provider_opts:
+        return url
+    normalized = {str(k): str(v) for k, v in provider_opts.items()}
+    return f"{url}\x00{json.dumps(normalized, sort_keys=True, ensure_ascii=False)}"
+
+
+def _anonymous_quota_available(adapter: BaseAdapter, store: StateStore | None) -> bool:
+    """Return True if anonymous mode is supported and not exhausted in the local ledger."""
+    if not adapter.manifest.auth.supports_anonymous():
+        return False
+    if store is None or not adapter.manifest.quota.anonymous:
+        return True
+    parsed = parse_quota(adapter.manifest.quota.anonymous)
+    if parsed is None:
+        return True
+    limit_units, period = parsed
+    used_anon = store.sum_recent_quota_units(adapter.id, period=period, mode="anonymous")
+    return used_anon < limit_units
+
+
+def _normalize_url(url: str) -> str:
+    try:
+        p = urlsplit(url.strip())
+        path = p.path.rstrip("/") or "/"
+        return urlunsplit((p.scheme.lower(), p.netloc.lower(), path, p.query, ""))
+    except ValueError:
+        return url.strip().lower()
+
+
+def resolve_auth_mode(
+    adapter: BaseAdapter,
+    *,
+    no_key: bool,
+    prefer_free: bool,
+    store: StateStore | None = None,
+) -> tuple[str | None, str | None]:
+    """Select 'keyed' or 'anonymous' per policy: keyed first unless --free / auth.prefer_free / no_key."""
+    auth = adapter.manifest.auth
+    has_key = bool(auth.api_key())
+    can_anon = auth.supports_anonymous()
+    can_keyed = auth.supports_keyed()
+
+    if no_key:
+        return ("anonymous", None) if can_anon else (None, "no_anonymous_mode")
+    if prefer_free or auth.prefer_free:
+        if can_anon:
+            # If local ledger shows anonymous quota is exhausted and a key is available, promote to keyed
+            if store is not None and can_keyed and has_key and adapter.manifest.quota.anonymous:
+                parsed = parse_quota(adapter.manifest.quota.anonymous)
+                if parsed is not None:
+                    limit_units, period = parsed
+                    used_anon = store.sum_recent_quota_units(adapter.id, period=period, mode="anonymous")
+                    if used_anon >= limit_units:
+                        return "keyed", None
+            return "anonymous", None
+        if can_keyed and has_key:
+            return "keyed", None
+        return None, "not_configured"
+    if can_keyed and has_key:
+        return "keyed", None
+    if can_anon:
+        return "anonymous", None
+    return None, "not_configured"
+
+
+class SearchRouter:
+    """Executes search, fetch, and provider ops under strict routing, paid-gate, and safety rules."""
+
+    def __init__(
+        self,
+        *,
+        registry: ProviderRegistry,
+        store: StateStore,
+        config: AppConfig,
+        client_factory: HttpClientFactory | None = None,
+    ) -> None:
+        self.registry = registry
+        self.store = store
+        self.config = config
+        self.client_factory = client_factory or HttpClientFactory()
+
+    # ---- chain resolution ---------------------------------------------
+    def resolve_chain(
+        self,
+        capability: str,
+        *,
+        use: str | None = None,
+        chain: list[str] | None = None,
+        region: str | None = None,
+    ) -> tuple[list[BaseAdapter], bool, list[str]]:
+        """Resolve ordered adapters. Returns (adapters, is_pin, warnings)."""
+        warnings: list[str] = []
+        if use and chain:
+            raise InputError("Cannot specify both --use and --chain")
+
+        if use:
+            pid = use.strip().lower()
+            adapter = self.registry.get(pid)
+            if adapter is None:
+                available = ", ".join(a.id for a in self.registry.all_adapters())
+                raise InputError(f"Unknown provider '{pid}' (available: {available})")
+            if pid in self.config.disabled_providers:
+                raise InputError(
+                    f"Provider '{pid}' is disabled in config.toml (run `searchmux config enable {pid}` to re-enable)",
+                    exit_code=ExitCode.AUTH_OR_BALANCE,
+                )
+            if not adapter.manifest.supports(capability):
+                raise InputError(f"Provider '{pid}' does not support '{capability}'")
+            return [adapter], True, warnings
+
+        if chain:
+            selected: list[BaseAdapter] = []
+            seen: set[str] = set()
+            for raw_name in chain:
+                pid = raw_name.strip().lower()
+                if not pid or pid in seen:
+                    continue
+                adapter = self.registry.get(pid)
+                if adapter is None:
+                    warnings.append(f"Ignored unknown provider '{pid}' in --chain")
+                    continue
+                if pid in self.config.disabled_providers:
+                    warnings.append(f"Ignored disabled provider '{pid}' in --chain")
+                    continue
+                if not adapter.manifest.supports(capability):
+                    warnings.append(f"Ignored '{pid}' in --chain (does not support {capability})")
+                    continue
+                seen.add(pid)
+                selected.append(adapter)
+            if not selected:
+                raise InputError(f"No enabled providers in --chain support '{capability}'")
+            return selected, False, warnings
+
+        # Auto chain selection: exclude non-general corpus (e.g. corpus="docs")
+        configured_chain = (
+            self.config.default_search_chain
+            if capability == "search"
+            else self.config.default_fetch_chain
+        )
+        effective_region = (region or self.config.default_region or "auto").lower()
+
+        candidates: list[BaseAdapter] = []
+        seen_ids: set[str] = set()
+
+        def _eligible(a: BaseAdapter) -> bool:
+            m = a.manifest
+            if m.id in self.config.disabled_providers:
+                return False
+            if not m.supports(capability):
+                return False
+            if m.corpus != "general":
+                return False
+            if effective_region in ("cn", "global") and m.region != effective_region:
+                return False
+            return True
+
+        for pid in configured_chain:
+            a = self.registry.get(pid)
+            if a and a.id not in seen_ids and _eligible(a):
+                seen_ids.add(a.id)
+                candidates.append(a)
+
+        for a in self.registry.all_adapters():
+            if a.id not in seen_ids and _eligible(a):
+                seen_ids.add(a.id)
+                candidates.append(a)
+
+        if not candidates:
+            raise InputError(
+                f"No eligible providers found for '{capability}' (region={effective_region})",
+                exit_code=ExitCode.ALL_FAILED,
+            )
+        return candidates, False, warnings
+
+    def _resolve_mode_and_cost(
+        self,
+        adapter: BaseAdapter,
+        *,
+        operation: str,
+        no_key: bool,
+        prefer_free: bool,
+        allow_paid: bool,
+        is_auto: bool,
+        results: int = 0,
+        pages: int = 0,
+        quality: str = "balanced",
+        op_name: str | None = None,
+    ) -> tuple[str | None, str | None, CostInfo]:
+        """Resolve auth mode and estimated cost, preferring free anonymous over paid keyed when applicable."""
+        mode, skip_reason = resolve_auth_mode(
+            adapter,
+            no_key=no_key,
+            prefer_free=prefer_free,
+            store=self.store,
+        )
+        if mode is None:
+            return None, skip_reason, CostInfo(0.0, adapter.manifest.pricing.currency, True)
+
+        cost = estimate_cost(
+            adapter.manifest,
+            operation=operation,
+            mode=mode,
+            results=results,
+            pages=pages,
+            quality=quality,
+            op_name=op_name,
+            store=self.store,
+        )
+        # If keyed mode would cost money while anonymous free quota is still available,
+        # prefer free anonymous in auto mode or when paid calls are disabled.
+        if (
+            mode == "keyed"
+            and cost.amount > 0.0
+            and (is_auto or not allow_paid)
+            and adapter.manifest.pricing.anonymous_free
+            and _anonymous_quota_available(adapter, self.store)
+        ):
+            anon_cost = estimate_cost(
+                adapter.manifest,
+                operation=operation,
+                mode="anonymous",
+                results=results,
+                pages=pages,
+                quality=quality,
+                op_name=op_name,
+                store=self.store,
+            )
+            if anon_cost.amount <= 0.0:
+                return "anonymous", None, anon_cost
+        return mode, None, cost
+
+    def _sort_auto_free_first(
+        self,
+        adapters: list[BaseAdapter],
+        *,
+        operation: str,
+        no_key: bool,
+        prefer_free: bool,
+        allow_paid: bool,
+        results: int = 0,
+        pages: int = 0,
+        quality: str = "balanced",
+    ) -> list[BaseAdapter]:
+        """Order auto-mode candidates: currently-free (cost == 0) first, then paid cheapest-first."""
+        scored: list[tuple[tuple[int, float, int, int], BaseAdapter]] = []
+        for idx, adapter in enumerate(adapters):
+            mode, _skip, cost = self._resolve_mode_and_cost(
+                adapter,
+                operation=operation,
+                no_key=no_key,
+                prefer_free=prefer_free,
+                allow_paid=allow_paid,
+                is_auto=True,
+                results=results,
+                pages=pages,
+                quality=quality,
+            )
+            if mode is None:
+                rank = (2, 1e9, adapter.manifest.priority, idx)
+            elif mode == "anonymous" and not _anonymous_quota_available(adapter, self.store):
+                rank = (1, 0.0, adapter.manifest.priority, idx)
+            elif cost.amount <= 0.0:
+                rank = (0, 0.0, adapter.manifest.priority, idx)
+            else:
+                usd_cost = convert_currency(cost.amount, cost.currency, "USD", usd_to_cny=self.config.usd_to_cny)
+                rank = (1, round(usd_cost, 6), adapter.manifest.priority, idx)
+            scored.append((rank, adapter))
+        scored.sort(key=lambda pair: pair[0])
+        return [adapter for _, adapter in scored]
+
+    # ---- search -------------------------------------------------------
+    def search(self, req: SearchRequest) -> SearchResponse:
+        if not req.query or not req.query.strip():
+            raise InputError("Search query must not be empty")
+        if req.limit < 1:
+            raise InputError("--limit must be >= 1")
+
+        is_auto = not req.use and not req.chain
+        allow_paid = self.config.allow_paid and not req.prefer_free and not req.no_key
+        adapters, is_pin, warnings = self.resolve_chain(
+            "search",
+            use=req.use,
+            chain=req.chain,
+            region=req.region,
+        )
+        if is_auto and not self.config.default_search_chain:
+            adapters = self._sort_auto_free_first(
+                adapters,
+                operation="search",
+                no_key=req.no_key,
+                prefer_free=req.prefer_free,
+                allow_paid=allow_paid,
+                results=req.limit,
+                quality=req.quality,
+            )
+        if req.fanout and not is_pin and len(adapters) > 1:
+            return self._search_fanout(req, adapters, warnings, is_auto=is_auto, allow_paid=allow_paid)
+        return self._search_single_chain(req, adapters, is_pin=is_pin, is_auto=is_auto, allow_paid=allow_paid, warnings=warnings)
+
+    def _search_single_chain(
+        self,
+        req: SearchRequest,
+        adapters: list[BaseAdapter],
+        *,
+        is_pin: bool,
+        is_auto: bool = False,
+        allow_paid: bool = False,
+        warnings: list[str],
+    ) -> SearchResponse:
+        budget_timer = TimeBudget(self.config.chain_deadline_seconds)
+        channel = "direct" if req.direct else "proxy"
+        attempts: list[AttemptRecord] = []
+        first_empty: SearchResponse | None = None
+        had_paid_skip = False
+        had_auth_skip = False
+        had_auth_error = False
+        had_transient_error = False
+        last_error: str | None = None
+
+        for adapter in adapters:
+            pid = adapter.id
+            if not is_pin and self.store.is_circuit_open(pid, channel):
+                attempts.append(AttemptRecord(provider=pid, outcome="skipped:circuit_open"))
+                warnings.append(f"{pid}: skipped (circuit breaker open)")
+                continue
+
+            mode, skip_reason, cost = self._resolve_mode_and_cost(
+                adapter,
+                operation="search",
+                no_key=req.no_key,
+                prefer_free=req.prefer_free,
+                allow_paid=allow_paid,
+                is_auto=is_auto,
+                results=req.limit,
+                quality=req.quality,
+            )
+            if mode is None:
+                attempts.append(AttemptRecord(provider=pid, outcome=f"skipped:{skip_reason}"))
+                had_auth_skip = True
+                if is_pin:
+                    return SearchResponse(
+                        ok=False,
+                        provider=pid,
+                        mode=None,
+                        latency_ms=budget_timer.elapsed_ms(),
+                        cost=CostInfo(0.0, adapter.manifest.pricing.currency, True),
+                        attempts=attempts,
+                        warnings=warnings,
+                        error=f"{pid}: cannot run ({skip_reason}; set [keys].{pid} in credentials.toml or run `searchmux config set-key {pid}`)",
+                        exit_code=ExitCode.AUTH_OR_BALANCE,
+                    )
+                continue
+
+            try:
+                check_paid_allowed(
+                    cost,
+                    provider=pid,
+                    allow_paid=allow_paid,
+                    free_only=req.prefer_free,
+                )
+            except PaidNotAllowedError as exc:
+                attempts.append(AttemptRecord(provider=pid, outcome="skipped:paid_disabled", mode=mode, error=str(exc)))
+                had_paid_skip = True
+                last_error = str(exc)
+                if is_pin:
+                    return SearchResponse(
+                        ok=False,
+                        provider=pid,
+                        mode=mode,
+                        latency_ms=budget_timer.elapsed_ms(),
+                        cost=cost,
+                        attempts=attempts,
+                        warnings=warnings,
+                        error=str(exc),
+                        exit_code=ExitCode.PAID_DISABLED,
+                    )
+                continue
+
+            if budget_timer.expired():
+                attempts.append(AttemptRecord(provider=pid, outcome="skipped:deadline", mode=mode))
+                break
+
+            call_timeout = budget_timer.bounded_timeout(adapter.manifest.timeouts.search)
+            call_start = time.monotonic()
+            try:
+                items, call_warnings = adapter.search(
+                    req,
+                    mode=mode,
+                    timeout=call_timeout,
+                    client_factory=self.client_factory,
+                )
+                call_ms = int((time.monotonic() - call_start) * 1000)
+                warnings.extend(call_warnings)
+                self.store.record_call_outcome(
+                    provider=pid,
+                    channel=channel,
+                    ok=True,
+                    threshold=self.config.circuit_breaker_threshold,
+                    open_seconds=self.config.circuit_breaker_seconds,
+                )
+                self.store.record_usage(
+                    provider=pid,
+                    op="search",
+                    mode=mode,
+                    ok=True,
+                    latency_ms=call_ms,
+                    cost_amount=cost.amount,
+                    cost_currency=cost.currency,
+                    estimated=cost.estimated,
+                    quota_units=cost.quota_units,
+                    target=req.query,
+                )
+
+                raw_payload = adapter.pop_last_raw() if req.raw else None
+                meta_payload = adapter.pop_last_meta()
+                if not items:
+                    attempts.append(AttemptRecord(provider=pid, outcome="empty", mode=mode, latency_ms=call_ms))
+                    resp = SearchResponse(
+                        ok=True,
+                        provider=pid,
+                        mode=mode,
+                        latency_ms=budget_timer.elapsed_ms(),
+                        cost=cost,
+                        attempts=list(attempts),
+                        results=[],
+                        meta=meta_payload,
+                        warnings=list(warnings),
+                        exit_code=ExitCode.EMPTY,
+                    )
+                    if is_pin:
+                        return resp
+                    if first_empty is None:
+                        first_empty = resp
+                    continue
+
+                attempts.append(AttemptRecord(provider=pid, outcome="ok", mode=mode, latency_ms=call_ms))
+                return SearchResponse(
+                    ok=True,
+                    provider=pid,
+                    mode=mode,
+                    latency_ms=budget_timer.elapsed_ms(),
+                    cost=cost,
+                    attempts=attempts,
+                    results=items,
+                    raw=raw_payload,
+                    meta=meta_payload,
+                    warnings=warnings,
+                    exit_code=ExitCode.OK,
+                )
+            except ProviderError as exc:
+                call_ms = int((time.monotonic() - call_start) * 1000)
+                attempts.append(
+                    AttemptRecord(
+                        provider=pid,
+                        outcome=f"error:{exc.kind.value}",
+                        mode=mode,
+                        latency_ms=call_ms,
+                        status_code=exc.status_code,
+                        error=exc.message,
+                    )
+                )
+                last_error = exc.message
+                self.store.record_usage(
+                    provider=pid,
+                    op="search",
+                    mode=mode,
+                    ok=False,
+                    latency_ms=call_ms,
+                    cost_amount=0.0,
+                    cost_currency=cost.currency,
+                    estimated=True,
+                    target=req.query,
+                )
+                if exc.fallback_eligible:
+                    had_transient_error = True
+                    self.store.record_call_outcome(
+                        provider=pid,
+                        channel=channel,
+                        ok=False,
+                        threshold=self.config.circuit_breaker_threshold,
+                        open_seconds=self.config.circuit_breaker_seconds,
+                    )
+
+                if not exc.fallback_eligible:
+                    if is_auto and exc.kind in (ErrorKind.AUTH_ERROR, ErrorKind.BALANCE_ERROR):
+                        had_auth_error = True
+                        warnings.append(f"{pid}: {exc.kind.value} ({exc.message}); trying next provider in auto mode")
+                        continue
+                    return SearchResponse(
+                        ok=False,
+                        provider=pid,
+                        mode=mode,
+                        latency_ms=budget_timer.elapsed_ms(),
+                        cost=CostInfo(0.0, cost.currency, True),
+                        attempts=attempts,
+                        warnings=warnings,
+                        error=exc.message,
+                        exit_code=ExitCode.AUTH_OR_BALANCE,
+                    )
+                if is_pin:
+                    return SearchResponse(
+                        ok=False,
+                        provider=pid,
+                        mode=mode,
+                        latency_ms=budget_timer.elapsed_ms(),
+                        cost=CostInfo(0.0, cost.currency, True),
+                        attempts=attempts,
+                        warnings=warnings,
+                        error=exc.message,
+                        exit_code=ExitCode.ALL_FAILED,
+                    )
+
+        if first_empty is not None:
+            first_empty.attempts = attempts
+            first_empty.warnings = warnings
+            first_empty.latency_ms = budget_timer.elapsed_ms()
+            return first_empty
+
+        if had_auth_error and not had_transient_error:
+            exit_code = ExitCode.AUTH_OR_BALANCE
+            err = last_error or "All attempted providers failed auth/balance checks"
+        elif had_paid_skip and not any(a.outcome.startswith("error:") for a in attempts):
+            exit_code = ExitCode.PAID_DISABLED
+            err = last_error or "All eligible providers require paid access (set allow_paid = true in config.toml)"
+        elif had_auth_skip and not any(a.outcome.startswith("error:") for a in attempts):
+            exit_code = ExitCode.AUTH_OR_BALANCE
+            err = "No configured providers available (missing API keys or anonymous mode)"
+        else:
+            exit_code = ExitCode.ALL_FAILED
+            err = last_error or "All providers failed"
+
+        return SearchResponse(
+            ok=False,
+            provider=None,
+            mode=None,
+            latency_ms=budget_timer.elapsed_ms(),
+            cost=CostInfo(0.0, "USD", True),
+            attempts=attempts,
+            warnings=warnings,
+            error=err,
+            exit_code=exit_code,
+        )
+
+    def _search_fanout(
+        self,
+        req: SearchRequest,
+        adapters: list[BaseAdapter],
+        warnings: list[str],
+        *,
+        is_auto: bool = False,
+        allow_paid: bool = False,
+    ) -> SearchResponse:
+        """Explicit opt-in parallel search across eligible providers with URL dedup."""
+        budget_timer = TimeBudget(self.config.chain_deadline_seconds)
+        channel = "direct" if req.direct else "proxy"
+        attempts: list[AttemptRecord] = []
+        plan: list[tuple[BaseAdapter, str, CostInfo]] = []
+        budget_currency = "USD"
+
+        for adapter in adapters:
+            pid = adapter.id
+            if self.store.is_circuit_open(pid, channel):
+                attempts.append(AttemptRecord(provider=pid, outcome="skipped:circuit_open"))
+                continue
+            mode, skip_reason, cost = self._resolve_mode_and_cost(
+                adapter,
+                operation="search",
+                no_key=req.no_key,
+                prefer_free=req.prefer_free,
+                allow_paid=allow_paid,
+                is_auto=is_auto,
+                results=req.limit,
+                quality=req.quality,
+            )
+            if mode is None:
+                attempts.append(AttemptRecord(provider=pid, outcome=f"skipped:{skip_reason}"))
+                continue
+            try:
+                check_paid_allowed(
+                    cost,
+                    provider=pid,
+                    allow_paid=allow_paid,
+                    free_only=req.prefer_free,
+                )
+            except PaidNotAllowedError as exc:
+                attempts.append(AttemptRecord(provider=pid, outcome="skipped:paid_disabled", mode=mode, error=str(exc)))
+                continue
+            plan.append((adapter, mode, cost))
+
+        if not plan:
+            has_paid_skip = any(a.outcome == "skipped:paid_disabled" for a in attempts)
+            return SearchResponse(
+                ok=False,
+                provider=None,
+                mode=None,
+                latency_ms=budget_timer.elapsed_ms(),
+                cost=CostInfo(0.0, budget_currency, True),
+                attempts=attempts,
+                warnings=warnings,
+                error="No providers eligible for --fanout (check allow_paid or API keys)",
+                exit_code=ExitCode.PAID_DISABLED if has_paid_skip else ExitCode.AUTH_OR_BALANCE,
+            )
+
+        def _run_one(item: tuple[BaseAdapter, str, CostInfo]) -> dict[str, Any]:
+            adapter, mode, cost = item
+            call_start = time.monotonic()
+            timeout = budget_timer.bounded_timeout(adapter.manifest.timeouts.search)
+            try:
+                rows, w = adapter.search(req, mode=mode, timeout=timeout, client_factory=self.client_factory)
+                return {
+                    "ok": True,
+                    "adapter": adapter,
+                    "mode": mode,
+                    "cost": cost,
+                    "rows": rows,
+                    "warnings": w,
+                    "latency_ms": int((time.monotonic() - call_start) * 1000),
+                }
+            except ProviderError as exc:
+                return {
+                    "ok": False,
+                    "adapter": adapter,
+                    "mode": mode,
+                    "cost": cost,
+                    "error": exc,
+                    "latency_ms": int((time.monotonic() - call_start) * 1000),
+                }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(plan)) as pool:
+            outcomes = list(pool.map(_run_one, plan))
+
+        # RRF (k=60) + round-robin rank interleave so multiple providers contribute fairly before [:limit]
+        rrf_k = 60
+        url_entries: dict[str, dict[str, Any]] = {}
+        ok_providers: list[str] = []
+        mode_by_provider: dict[str, str] = {}
+        ok_modes: set[str] = set()
+        total_cost = 0.0
+        currencies: set[str] = set()
+
+        for provider_idx, res in enumerate(outcomes):
+            adapter: BaseAdapter = res["adapter"]
+            pid = adapter.id
+            mode = res["mode"]
+            cost: CostInfo = res["cost"]
+            latency_ms = res["latency_ms"]
+            if res["ok"]:
+                rows: list[SearchItem] = res["rows"]
+                warnings.extend(res["warnings"])
+                self.store.record_call_outcome(provider=pid, channel=channel, ok=True)
+                self.store.record_usage(
+                    provider=pid,
+                    op="search",
+                    mode=mode,
+                    ok=True,
+                    latency_ms=latency_ms,
+                    cost_amount=cost.amount,
+                    cost_currency=cost.currency,
+                    quota_units=cost.quota_units,
+                    target=req.query,
+                )
+                ok_providers.append(pid)
+                mode_by_provider[pid] = mode
+                ok_modes.add(mode)
+                currencies.add(cost.currency)
+                total_cost += convert_currency(
+                    cost.amount,
+                    cost.currency,
+                    budget_currency if len(currencies) > 1 else cost.currency,
+                    usd_to_cny=self.config.usd_to_cny,
+                )
+                attempts.append(
+                    AttemptRecord(
+                        provider=pid,
+                        outcome="ok" if rows else "empty",
+                        mode=mode,
+                        latency_ms=latency_ms,
+                    )
+                )
+                seen_in_provider: set[str] = set()
+                for rank, row in enumerate(rows):
+                    key = _normalize_url(row.url)
+                    if key in seen_in_provider:
+                        continue
+                    seen_in_provider.add(key)
+                    contrib = 1.0 / (rrf_k + rank + 1)
+                    if key not in url_entries:
+                        url_entries[key] = {
+                            "item": row,
+                            "rrf": contrib,
+                            "best_rank": rank,
+                            "provider_idx": provider_idx,
+                        }
+                    else:
+                        entry = url_entries[key]
+                        entry["rrf"] += contrib
+                        if rank < entry["best_rank"]:
+                            entry["best_rank"] = rank
+            else:
+                exc: ProviderError = res["error"]
+                self.store.record_usage(
+                    provider=pid,
+                    op="search",
+                    mode=mode,
+                    ok=False,
+                    latency_ms=latency_ms,
+                    cost_amount=0.0,
+                    cost_currency=cost.currency,
+                    quota_units=0.0,
+                    target=req.query,
+                )
+                if exc.fallback_eligible:
+                    self.store.record_call_outcome(
+                        provider=pid,
+                        channel=channel,
+                        ok=False,
+                        threshold=self.config.circuit_breaker_threshold,
+                        open_seconds=self.config.circuit_breaker_seconds,
+                    )
+                attempts.append(
+                    AttemptRecord(
+                        provider=pid,
+                        outcome=f"error:{exc.kind.value}",
+                        mode=mode,
+                        latency_ms=latency_ms,
+                        status_code=exc.status_code,
+                        error=exc.message,
+                    )
+                )
+
+        if not ok_providers:
+            return SearchResponse(
+                ok=False,
+                provider=None,
+                mode=None,
+                latency_ms=budget_timer.elapsed_ms(),
+                cost=CostInfo(0.0, budget_currency, True),
+                attempts=attempts,
+                warnings=warnings,
+                error="All providers failed in --fanout mode",
+                exit_code=ExitCode.ALL_FAILED,
+            )
+
+        ranked_entries = sorted(
+            url_entries.values(),
+            key=lambda e: (-e["rrf"], e["best_rank"], e["provider_idx"]),
+        )
+        final_rows = [e["item"] for e in ranked_entries[: req.limit]]
+
+        out_currency = next(iter(currencies)) if len(currencies) == 1 else budget_currency
+        if final_rows:
+            final_providers = list(dict.fromkeys(r.provider for r in final_rows))
+            top_provider = final_providers[0] if len(final_providers) == 1 else "mixed"
+            final_modes = {mode_by_provider[p] for p in final_providers if p in mode_by_provider}
+            top_mode = next(iter(final_modes)) if len(final_modes) == 1 else "mixed"
+        else:
+            top_provider = ok_providers[0] if len(ok_providers) == 1 else "mixed"
+            top_mode = next(iter(ok_modes)) if len(ok_modes) == 1 else "mixed"
+        return SearchResponse(
+            ok=True,
+            provider=top_provider,
+            mode=top_mode,
+            latency_ms=budget_timer.elapsed_ms(),
+            cost=CostInfo(round(total_cost, 6), out_currency, True),
+            attempts=attempts,
+            results=final_rows,
+            warnings=warnings,
+            exit_code=ExitCode.OK if final_rows else ExitCode.EMPTY,
+        )
+
+    # ---- fetch --------------------------------------------------------
+    def fetch(self, req: FetchRequest) -> FetchResponse:
+        if not req.url or not req.url.strip():
+            raise InputError("URL must not be empty")
+        url = req.url.strip()
+        check_fetch_url(url, allow_private=req.allow_private, dns_timeout=self.config.dns_timeout_seconds)
+
+        is_auto = not req.use and not req.chain
+        allow_paid = self.config.allow_paid and not req.prefer_free and not req.no_key
+        adapters, is_pin, warnings = self.resolve_chain(
+            "fetch",
+            use=req.use,
+            chain=req.chain,
+        )
+        if is_auto and not self.config.default_fetch_chain:
+            adapters = self._sort_auto_free_first(
+                adapters,
+                operation="fetch",
+                no_key=req.no_key,
+                prefer_free=req.prefer_free,
+                allow_paid=allow_paid,
+                pages=1,
+            )
+
+        # Check URL+options-scoped fetch cache first unless --no-cache or --raw
+        cache_key = _fetch_cache_key(url, req.provider_opts)
+        if not req.no_cache and not req.raw:
+            cached = self.store.get_cached_fetch(url, cache_key=cache_key)
+            if cached is not None and (not req.use or cached.provider == req.use.strip().lower()):
+                return FetchResponse(
+                    ok=True,
+                    provider=cached.provider,
+                    mode="cached",
+                    latency_ms=0,
+                    cached=True,
+                    cost=CostInfo(0.0, "USD", estimated=False),
+                    attempts=[AttemptRecord(provider=cached.provider, outcome="cache_hit")],
+                    result=FetchItem(
+                        provider=cached.provider,
+                        url=cached.url,
+                        title=cached.title,
+                        content=cached.content,
+                        meta=cached.meta,
+                    ),
+                    exit_code=ExitCode.OK,
+                )
+
+        budget_timer = TimeBudget(self.config.chain_deadline_seconds)
+        channel = "direct" if req.direct else "proxy"
+        attempts: list[AttemptRecord] = []
+        had_paid_skip = False
+        had_auth_skip = False
+        had_auth_error = False
+        had_transient_error = False
+        last_error: str | None = None
+
+        for adapter in adapters:
+            pid = adapter.id
+            if not is_pin and self.store.is_circuit_open(pid, channel):
+                attempts.append(AttemptRecord(provider=pid, outcome="skipped:circuit_open"))
+                warnings.append(f"{pid}: skipped (circuit breaker open)")
+                continue
+
+            mode, skip_reason, cost = self._resolve_mode_and_cost(
+                adapter,
+                operation="fetch",
+                no_key=req.no_key,
+                prefer_free=req.prefer_free,
+                allow_paid=allow_paid,
+                is_auto=is_auto,
+                pages=1,
+            )
+            if mode is None:
+                attempts.append(AttemptRecord(provider=pid, outcome=f"skipped:{skip_reason}"))
+                had_auth_skip = True
+                if is_pin:
+                    return FetchResponse(
+                        ok=False,
+                        provider=pid,
+                        mode=None,
+                        latency_ms=budget_timer.elapsed_ms(),
+                        cost=CostInfo(0.0, adapter.manifest.pricing.currency, True),
+                        attempts=attempts,
+                        warnings=warnings,
+                        error=f"{pid}: cannot run ({skip_reason}; set [keys].{pid} in credentials.toml or run `searchmux config set-key {pid}`)",
+                        exit_code=ExitCode.AUTH_OR_BALANCE,
+                    )
+                continue
+
+            try:
+                check_paid_allowed(
+                    cost,
+                    provider=pid,
+                    allow_paid=allow_paid,
+                    free_only=req.prefer_free,
+                )
+            except PaidNotAllowedError as exc:
+                attempts.append(AttemptRecord(provider=pid, outcome="skipped:paid_disabled", mode=mode, error=str(exc)))
+                had_paid_skip = True
+                last_error = str(exc)
+                if is_pin:
+                    return FetchResponse(
+                        ok=False,
+                        provider=pid,
+                        mode=mode,
+                        latency_ms=budget_timer.elapsed_ms(),
+                        cost=cost,
+                        attempts=attempts,
+                        warnings=warnings,
+                        error=str(exc),
+                        exit_code=ExitCode.PAID_DISABLED,
+                    )
+                continue
+
+            if budget_timer.expired():
+                attempts.append(AttemptRecord(provider=pid, outcome="skipped:deadline", mode=mode))
+                break
+
+            call_timeout = budget_timer.bounded_timeout(adapter.manifest.timeouts.fetch)
+            call_start = time.monotonic()
+            try:
+                call_req = FetchRequest(
+                    url=url,
+                    provider_opts=dict(req.provider_opts),
+                    use=req.use,
+                    chain=req.chain,
+                    no_key=req.no_key,
+                    prefer_free=req.prefer_free,
+                    direct=req.direct,
+                    no_cache=req.no_cache,
+                    allow_private=req.allow_private,
+                    raw=req.raw,
+                )
+                raw_item, call_warnings = adapter.fetch(
+                    call_req,
+                    mode=mode,
+                    timeout=call_timeout,
+                    client_factory=self.client_factory,
+                )
+                call_ms = int((time.monotonic() - call_start) * 1000)
+                warnings.extend(call_warnings)
+
+                # Post-fetch reported-URL check against private redirects
+                if raw_item.url and raw_item.url != url and not req.allow_private:
+                    try:
+                        check_fetch_url(raw_item.url, allow_private=False, dns_timeout=self.config.dns_timeout_seconds)
+                    except InputError as exc:
+                        raise ProviderError(
+                            f"{pid}: redirected to disallowed host ({exc})",
+                            kind=ErrorKind.POLICY_REJECTED,
+                            provider=pid,
+                        ) from exc
+
+                self.store.record_call_outcome(provider=pid, channel=channel, ok=True)
+                self.store.record_usage(
+                    provider=pid,
+                    op="fetch",
+                    mode=mode,
+                    ok=True,
+                    latency_ms=call_ms,
+                    cost_amount=cost.amount,
+                    cost_currency=cost.currency,
+                    estimated=cost.estimated,
+                    quota_units=cost.quota_units,
+                    target=url,
+                )
+                self.store.put_cached_fetch(
+                    url=url,
+                    provider=pid,
+                    title=raw_item.title,
+                    content=raw_item.content,
+                    original_length=len(raw_item.content),
+                    ttl_seconds=self.config.fetch_cache_ttl_seconds,
+                    cache_key=cache_key,
+                    meta=raw_item.meta,
+                )
+                attempts.append(AttemptRecord(provider=pid, outcome="ok", mode=mode, latency_ms=call_ms))
+                raw_payload = adapter.pop_last_raw() if req.raw else None
+                return FetchResponse(
+                    ok=True,
+                    provider=pid,
+                    mode=mode,
+                    latency_ms=budget_timer.elapsed_ms(),
+                    cached=False,
+                    cost=cost,
+                    attempts=attempts,
+                    result=raw_item,
+                    raw=raw_payload,
+                    warnings=warnings,
+                    exit_code=ExitCode.OK,
+                )
+            except ProviderError as exc:
+                call_ms = int((time.monotonic() - call_start) * 1000)
+                attempts.append(
+                    AttemptRecord(
+                        provider=pid,
+                        outcome=f"error:{exc.kind.value}",
+                        mode=mode,
+                        latency_ms=call_ms,
+                        status_code=exc.status_code,
+                        error=exc.message,
+                    )
+                )
+                last_error = exc.message
+                self.store.record_usage(
+                    provider=pid,
+                    op="fetch",
+                    mode=mode,
+                    ok=False,
+                    latency_ms=call_ms,
+                    cost_amount=0.0,
+                    cost_currency=cost.currency,
+                    target=url,
+                )
+                if exc.fallback_eligible:
+                    had_transient_error = True
+                    self.store.record_call_outcome(
+                        provider=pid,
+                        channel=channel,
+                        ok=False,
+                        threshold=self.config.circuit_breaker_threshold,
+                        open_seconds=self.config.circuit_breaker_seconds,
+                    )
+                if not exc.fallback_eligible:
+                    if is_auto and exc.kind in (ErrorKind.AUTH_ERROR, ErrorKind.BALANCE_ERROR):
+                        had_auth_error = True
+                        warnings.append(f"{pid}: {exc.kind.value} ({exc.message}); trying next provider in auto mode")
+                        continue
+                    return FetchResponse(
+                        ok=False,
+                        provider=pid,
+                        mode=mode,
+                        latency_ms=budget_timer.elapsed_ms(),
+                        cost=CostInfo(0.0, cost.currency, True),
+                        attempts=attempts,
+                        warnings=warnings,
+                        error=exc.message,
+                        exit_code=ExitCode.AUTH_OR_BALANCE,
+                    )
+                if is_pin:
+                    return FetchResponse(
+                        ok=False,
+                        provider=pid,
+                        mode=mode,
+                        latency_ms=budget_timer.elapsed_ms(),
+                        cost=CostInfo(0.0, cost.currency, True),
+                        attempts=attempts,
+                        warnings=warnings,
+                        error=exc.message,
+                        exit_code=ExitCode.ALL_FAILED,
+                    )
+
+        if had_auth_error and not had_transient_error:
+            exit_code = ExitCode.AUTH_OR_BALANCE
+            err = last_error or "All attempted fetch providers failed auth/balance checks"
+        elif had_paid_skip and not any(a.outcome.startswith("error:") for a in attempts):
+            exit_code = ExitCode.PAID_DISABLED
+            err = last_error or "All eligible fetch providers require paid access (set allow_paid = true in config.toml)"
+        elif had_auth_skip and not any(a.outcome.startswith("error:") for a in attempts):
+            exit_code = ExitCode.AUTH_OR_BALANCE
+            err = "No configured fetch providers available"
+        else:
+            exit_code = ExitCode.ALL_FAILED
+            err = last_error or "All fetch providers failed"
+
+        return FetchResponse(
+            ok=False,
+            provider=None,
+            mode=None,
+            latency_ms=budget_timer.elapsed_ms(),
+            cost=CostInfo(0.0, "USD", True),
+            attempts=attempts,
+            warnings=warnings,
+            error=err,
+            exit_code=exit_code,
+        )
+
+    def fetch_many(self, urls: list[str], template: FetchRequest) -> tuple[dict[str, Any], ExitCode]:
+        """Batch fetch multiple URLs: uses native single-call batching when supported, else loops."""
+        cleaned_urls: list[str] = []
+        seen: set[str] = set()
+        for raw in urls:
+            u = raw.strip()
+            if u and u not in seen:
+                seen.add(u)
+                cleaned_urls.append(u)
+        if not cleaned_urls:
+            raise InputError("At least one URL is required for batch fetch")
+
+        # Validate routing & disabled providers upfront before cache or network
+        is_auto = not template.use and not template.chain
+        allow_paid = self.config.allow_paid and not template.prefer_free and not template.no_key
+        adapters, is_pin, chain_warnings = self.resolve_chain("fetch", use=template.use, chain=template.chain)
+
+        # Pre-flight SSRF check on every target before any network call
+        for u in cleaned_urls:
+            check_fetch_url(u, allow_private=template.allow_private, dns_timeout=self.config.dns_timeout_seconds)
+
+        started = time.monotonic()
+        responses: dict[str, FetchResponse] = {}
+        pending: list[str] = []
+
+        # 1. Serve cached URLs first (unless --no-cache)
+        for u in cleaned_urls:
+            if not template.no_cache:
+                c_key = _fetch_cache_key(u, template.provider_opts)
+                cached = self.store.get_cached_fetch(u, cache_key=c_key)
+                if cached is not None and (not template.use or cached.provider == template.use.strip().lower()):
+                    responses[u] = FetchResponse(
+                        ok=True,
+                        provider=cached.provider,
+                        mode="cached",
+                        latency_ms=0,
+                        cached=True,
+                        cost=CostInfo(0.0, "USD", estimated=False),
+                        attempts=[AttemptRecord(provider=cached.provider, outcome="cache_hit")],
+                        result=FetchItem(
+                            provider=cached.provider,
+                            url=cached.url,
+                            title=cached.title,
+                            content=cached.content,
+                            meta=cached.meta,
+                        ),
+                        exit_code=ExitCode.OK,
+                    )
+                    continue
+            pending.append(u)
+
+        # 2. Try native single-request batching if the first eligible healthy provider supports it
+        warnings: list[str] = list(chain_warnings)
+        if len(pending) > 1:
+            if is_auto and not self.config.default_fetch_chain:
+                adapters = self._sort_auto_free_first(
+                    adapters,
+                    operation="fetch",
+                    no_key=template.no_key,
+                    prefer_free=template.prefer_free,
+                    allow_paid=allow_paid,
+                    pages=len(pending),
+                )
+            channel = "direct" if template.direct else "proxy"
+            first = next(
+                (a for a in adapters if is_pin or not self.store.is_circuit_open(a.id, channel)),
+                adapters[0],
+            )
+            if first.supports_batch_fetch():
+                mode, _skip_reason, batch_cost = self._resolve_mode_and_cost(
+                    first,
+                    operation="fetch",
+                    no_key=template.no_key,
+                    prefer_free=template.prefer_free,
+                    allow_paid=allow_paid,
+                    is_auto=is_auto,
+                    pages=len(pending),
+                )
+                if mode is not None:
+                    try:
+                        check_paid_allowed(
+                            batch_cost,
+                            provider=first.id,
+                            allow_paid=allow_paid,
+                            free_only=template.prefer_free,
+                        )
+                    except PaidNotAllowedError as exc:
+                        if is_pin:
+                            return (
+                                {
+                                    "ok": False,
+                                    "batch": True,
+                                    "count": len(cleaned_urls),
+                                    "succeeded": len(responses),
+                                    "failed": len(pending),
+                                    "error": str(exc),
+                                    "cost": batch_cost.to_dict(),
+                                    "items": [responses[u].to_dict() for u in cleaned_urls if u in responses],
+                                },
+                                ExitCode.PAID_DISABLED,
+                            )
+                    else:
+                        call_start = time.monotonic()
+                        raw_req = FetchRequest(
+                            url=pending[0],
+                            provider_opts=dict(template.provider_opts),
+                            use=first.id,
+                            no_key=template.no_key,
+                            prefer_free=template.prefer_free,
+                            direct=template.direct,
+                            no_cache=template.no_cache,
+                            allow_private=template.allow_private,
+                        )
+                        try:
+                            ok_map, err_map, b_warnings = first.fetch_batch(
+                                pending,
+                                raw_req,
+                                mode=mode,
+                                timeout=first.manifest.timeouts.fetch,
+                                client_factory=self.client_factory,
+                            )
+                            call_ms = int((time.monotonic() - call_start) * 1000)
+                            warnings.extend(b_warnings)
+                            billed_amount = batch_cost.amount if ok_map else 0.0
+                            per_url_cost = round(batch_cost.amount / max(1, len(pending)), 6)
+                            self.store.record_usage(
+                                provider=first.id,
+                                op="fetch_batch",
+                                mode=mode,
+                                ok=bool(ok_map),
+                                latency_ms=call_ms,
+                                cost_amount=billed_amount,
+                                cost_currency=batch_cost.currency,
+                                quota_units=batch_cost.quota_units if ok_map else 0.0,
+                                target=f"batch:{len(pending)}",
+                            )
+                            remaining_after_batch: list[str] = []
+                            for u in pending:
+                                if u in ok_map:
+                                    raw_item = ok_map[u]
+                                    # Post-fetch SSRF redirect recheck (identical to single fetch)
+                                    if raw_item.url and raw_item.url != u and not template.allow_private:
+                                        try:
+                                            check_fetch_url(
+                                                raw_item.url,
+                                                allow_private=False,
+                                                dns_timeout=self.config.dns_timeout_seconds,
+                                            )
+                                        except InputError as exc:
+                                            msg = f"{first.id}: redirected to disallowed host ({exc})"
+                                            responses[u] = FetchResponse(
+                                                ok=False,
+                                                provider=first.id,
+                                                mode=mode,
+                                                latency_ms=call_ms,
+                                                cost=CostInfo(per_url_cost, batch_cost.currency, True),
+                                                attempts=[
+                                                    AttemptRecord(
+                                                        provider=first.id,
+                                                        outcome=f"error:{ErrorKind.POLICY_REJECTED.value}",
+                                                        mode=mode,
+                                                        error=msg,
+                                                    )
+                                                ],
+                                                error=msg,
+                                                exit_code=ExitCode.ALL_FAILED,
+                                            )
+                                            continue
+                                    self.store.put_cached_fetch(
+                                        url=u,
+                                        provider=first.id,
+                                        title=raw_item.title,
+                                        content=raw_item.content,
+                                        original_length=len(raw_item.content),
+                                        ttl_seconds=self.config.fetch_cache_ttl_seconds,
+                                        cache_key=_fetch_cache_key(u, template.provider_opts),
+                                        meta=raw_item.meta,
+                                    )
+                                    responses[u] = FetchResponse(
+                                        ok=True,
+                                        provider=first.id,
+                                        mode=mode,
+                                        latency_ms=call_ms,
+                                        cached=False,
+                                        cost=CostInfo(per_url_cost, batch_cost.currency, True),
+                                        attempts=[AttemptRecord(provider=first.id, outcome="ok:batch", mode=mode, latency_ms=call_ms)],
+                                        result=raw_item,
+                                        exit_code=ExitCode.OK,
+                                    )
+                                elif is_pin:
+                                    responses[u] = FetchResponse(
+                                        ok=False,
+                                        provider=first.id,
+                                        mode=mode,
+                                        latency_ms=call_ms,
+                                        cost=CostInfo(0.0, batch_cost.currency, True),
+                                        attempts=[AttemptRecord(provider=first.id, outcome="error:upstream_error", mode=mode, error=err_map.get(u, "failed"))],
+                                        error=err_map.get(u, "extraction failed"),
+                                        exit_code=ExitCode.ALL_FAILED,
+                                    )
+                                else:
+                                    remaining_after_batch.append(u)
+                            pending = remaining_after_batch
+                        except ProviderError as exc:
+                            if not exc.fallback_eligible or is_pin:
+                                if is_auto and exc.kind in (ErrorKind.AUTH_ERROR, ErrorKind.BALANCE_ERROR):
+                                    warnings.append(f"{first.id}: {exc.kind.value} ({exc.message}); falling back in auto batch fetch")
+                                else:
+                                    code = ExitCode.AUTH_OR_BALANCE if not exc.fallback_eligible else ExitCode.ALL_FAILED
+                                    return (
+                                        {
+                                            "ok": False,
+                                            "batch": True,
+                                            "count": len(cleaned_urls),
+                                            "succeeded": len(responses),
+                                            "failed": len(pending),
+                                            "error": exc.message,
+                                            "items": [responses[u].to_dict() for u in cleaned_urls if u in responses],
+                                        },
+                                        code,
+                                    )
+
+        # 3. Loop remaining URLs individually
+        for u in pending:
+            sub_req = FetchRequest(
+                url=u,
+                provider_opts=dict(template.provider_opts),
+                use=template.use,
+                chain=template.chain,
+                no_key=template.no_key,
+                prefer_free=template.prefer_free,
+                direct=template.direct,
+                no_cache=template.no_cache,
+                allow_private=template.allow_private,
+            )
+            responses[u] = self.fetch(sub_req)
+
+        ordered = [responses[u] for u in cleaned_urls]
+        ok_count = sum(1 for r in ordered if r.ok)
+        fail_count = len(ordered) - ok_count
+        currencies = {r.cost.currency for r in ordered if r.cost.amount > 0}
+        out_currency = next(iter(currencies)) if len(currencies) == 1 else "USD"
+        total_cost = round(
+            sum(
+                convert_currency(r.cost.amount, r.cost.currency, out_currency, usd_to_cny=self.config.usd_to_cny)
+                for r in ordered
+            ),
+            6,
+        )
+
+        if ok_count > 0:
+            exit_code = ExitCode.OK
+        elif any(r.exit_code == ExitCode.PAID_DISABLED for r in ordered):
+            exit_code = ExitCode.PAID_DISABLED
+        elif any(r.exit_code == ExitCode.AUTH_OR_BALANCE for r in ordered):
+            exit_code = ExitCode.AUTH_OR_BALANCE
+        else:
+            exit_code = ExitCode.ALL_FAILED
+
+        payload: dict[str, Any] = {
+            "ok": ok_count > 0,
+            "batch": True,
+            "count": len(ordered),
+            "succeeded": ok_count,
+            "failed": fail_count,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "cost": CostInfo(total_cost, out_currency, True).to_dict(),
+            "items": [r.to_dict() for r in ordered],
+        }
+        if warnings:
+            payload["warnings"] = warnings
+        return payload, exit_code
+
+    # ---- vendor-specific op (pinned, never falls back) ----------------
+    def execute_op(self, req: OpRequest) -> OpResponse:
+        pid = req.provider.strip().lower()
+        op_name = req.op.strip().lower()
+        adapter = self.registry.get(pid)
+        if adapter is None:
+            raise InputError(f"Unknown provider '{pid}'")
+        if pid in self.config.disabled_providers:
+            raise InputError(
+                f"Provider '{pid}' is disabled in config.toml (run `searchmux config enable {pid}` to re-enable)",
+                exit_code=ExitCode.AUTH_OR_BALANCE,
+            )
+        if not adapter.manifest.supports_op(op_name):
+            available = ", ".join(adapter.manifest.ops) or "(none)"
+            raise InputError(f"Provider '{pid}' does not support op '{op_name}' (supported: {available})")
+
+        allow_paid = self.config.allow_paid and not req.prefer_free and not req.no_key
+        mode, skip_reason = resolve_auth_mode(adapter, no_key=req.no_key, prefer_free=req.prefer_free, store=self.store)
+        if mode is None:
+            return OpResponse(
+                ok=False,
+                provider=pid,
+                op=op_name,
+                mode=None,
+                latency_ms=0,
+                cost=CostInfo(0.0, adapter.manifest.pricing.currency, True),
+                attempts=[AttemptRecord(provider=pid, outcome=f"skipped:{skip_reason}")],
+                error=f"{pid}.{op_name}: cannot run ({skip_reason}; set [keys].{pid} in credentials.toml or run `searchmux config set-key {pid}`)",
+                exit_code=ExitCode.AUTH_OR_BALANCE,
+            )
+
+        cost = estimate_cost(
+            adapter.manifest,
+            operation="op",
+            op_name=op_name,
+            mode=mode,
+            store=self.store,
+        )
+        try:
+            check_paid_allowed(
+                cost,
+                provider=pid,
+                allow_paid=allow_paid,
+                free_only=req.prefer_free,
+            )
+        except PaidNotAllowedError as exc:
+            return OpResponse(
+                ok=False,
+                provider=pid,
+                op=op_name,
+                mode=mode,
+                latency_ms=0,
+                cost=cost,
+                attempts=[AttemptRecord(provider=pid, outcome="skipped:paid_disabled", mode=mode, error=str(exc))],
+                error=str(exc),
+                exit_code=ExitCode.PAID_DISABLED,
+            )
+
+        started = time.monotonic()
+        try:
+            data, warnings = adapter.execute_op(
+                req,
+                mode=mode,
+                timeout=adapter.manifest.timeouts.op,
+                client_factory=self.client_factory,
+            )
+            ms = int((time.monotonic() - started) * 1000)
+            self.store.record_usage(
+                provider=pid,
+                op=f"op:{op_name}",
+                mode=mode,
+                ok=True,
+                latency_ms=ms,
+                cost_amount=cost.amount,
+                cost_currency=cost.currency,
+                quota_units=cost.quota_units,
+                target=req.url or op_name,
+            )
+            return OpResponse(
+                ok=True,
+                provider=pid,
+                op=op_name,
+                mode=mode,
+                latency_ms=ms,
+                cost=cost,
+                data=data,
+                attempts=[AttemptRecord(provider=pid, outcome="ok", mode=mode, latency_ms=ms)],
+                warnings=warnings,
+                exit_code=ExitCode.OK,
+            )
+        except ProviderError as exc:
+            ms = int((time.monotonic() - started) * 1000)
+            self.store.record_usage(
+                provider=pid,
+                op=f"op:{op_name}",
+                mode=mode,
+                ok=False,
+                latency_ms=ms,
+                cost_amount=0.0,
+                cost_currency=cost.currency,
+                target=req.url or op_name,
+            )
+            exit_code = ExitCode.AUTH_OR_BALANCE if not exc.fallback_eligible else ExitCode.ALL_FAILED
+            return OpResponse(
+                ok=False,
+                provider=pid,
+                op=op_name,
+                mode=mode,
+                latency_ms=ms,
+                cost=CostInfo(0.0, cost.currency, True),
+                attempts=[
+                    AttemptRecord(
+                        provider=pid,
+                        outcome=f"error:{exc.kind.value}",
+                        mode=mode,
+                        latency_ms=ms,
+                        status_code=exc.status_code,
+                        error=exc.message,
+                    )
+                ],
+                error=exc.message,
+                exit_code=exit_code,
+            )

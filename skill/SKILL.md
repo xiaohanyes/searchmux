@@ -1,0 +1,64 @@
+---
+name: searchmux
+description: Unified web search (`search`), webpage Markdown extraction (`fetch`, single or batch), official library/framework docs search (`context7`), structured vertical search (`anysearch`), site mapping/crawling (`tavily`), and similar-page or cited Q&A (`exa`) via the `searchmux` CLI in this skill directory.
+---
+
+# `searchmux` Search & Fetch Skill
+
+Run the standalone CLI binary in this skill directory directly (it automatically binds this folder's `config.toml`, `credentials.toml`, and `state.db`):
+- Windows: `<this_skill_dir>\searchmux.exe ...`
+- macOS / Linux: `<this_skill_dir>/searchmux ...`
+
+> **SECURITY RULE**: NEVER read, print, or inspect `credentials.toml`. Use `<skill_cli> providers` or `<skill_cli> config show` to check status (keys are masked).
+
+## 1. Tools & Default Behavior
+
+- **`search <query>`**: Searches the web and returns titles, URLs, and snippets.
+- **`fetch <url1> [url2 ...]`**: Fetches one or more URLs as clean Markdown (multiple URLs batch automatically and reuse local cache).
+- **`op [<provider>.<op>]`**: Lists or invokes provider-specific endpoints beyond search/fetch.
+
+**Omit `-p` by default.** Without `-p`, `auto` skips disabled providers, prioritizes free quotas (`anysearch` → `tavily` → `exa` → `yuanbao`), and automatically fails over on errors or single-provider 401/402. Paid calls are controlled solely by `allow_paid` in `config.toml`. Pin `-p` only when you want a specific provider's extra strength (or `context7`, which is excluded from `auto`).
+
+## 2. Providers
+
+All 5 general providers can search any web topic and support `fetch` (except `yuanbao`, which is search-only); the right column highlights **additional strengths & extra endpoints**, not restrictions. Only `context7` is docs-only.
+
+| Provider | Free / Cost | Additional Strengths & Notes |
+|---|---|---|
+| `anysearch` | **1,000/day free** (daily reset) | 23 structured vertical domains (stocks, CVEs, DOIs, patents, flights, code): run free `op anysearch.sub-domains -o domain=<d>` first to get `tag` & `params`. *No `--recency`.* |
+| `tavily` | **1,000 cr/mo free** (then \$0.008/cr) | Strong JS-heavy page fetch (retry `-o extract_depth=advanced` if needed; add `-o query="..."` only for targeted chunks on long pages) and **Map → Crawl** (`op tavily.map` before `op tavily.crawl`, key required). Also supports `-o topic=news`, `-o include_answer=true` (`meta.answer`). |
+| `exa` | **\$10/mo free** (then \$0.004–\$0.012; fetch \$0.001) | Semantic/neural ranking, `-o category="research paper"\|"company"\|"github"\|"news"`, `op exa.similar` (pages similar to a URL), and `op exa.answer` (\$0.005, cited Q&A). |
+| `yuanbao` | **2,000/mo free** (then ¥0.02) | Fast direct REST search; Chinese & WeChat/Tencent coverage; live vertical cards (weather/stocks/FX/gold) via `-o Mode=1` (`0` web, `2` mixed); industry filter `-o Industry=gov\|news\|acad\|finance`. **Search only (no `fetch`) — omit `-p` to fetch its URLs.** |
+| `deepseek` | **Paid ¥0.005/call** (needs `allow_paid = true`) | Flat rate even at `-n 50`; fast search with rich LLM `summary` in `snippet` and reliable publish dates. Supports search operators (`-site:`, `"exact"`, `before:`), `--recency` (auto `after:`), and `-o ori_question="..."` (keep `query` ≤ 128 chars). |
+| `context7` | **1,000/mo free** (then \$0.005) | **Official library/framework/API docs only** (excluded from `auto` — must `-p context7`). `search`: pass `-o library=a,b` (≤4), optional `-o version=...` and `-n` (up to 20). `fetch`: pass `-o query="..."` for targeted sections (or omit `query` and page via `-o offset=<result.meta.next_offset>`). |
+
+## 3. Commands
+
+```bash
+# Default free-first web search & single/batch webpage fetch
+<skill_cli> search "query" [-p P|P1,P2] [-n 5] [--recency day|week|month|year] [--quality fast|balanced|deep] [-o site=...] [--raw]
+<skill_cli> fetch <url1> [url2 ...] [-p P|P1,P2] [-o k=v] [--no-cache] [--raw]
+
+# Provider-specific features
+<skill_cli> search "App Router streaming" -p context7 -o library=next.js -o version=15.0.0
+<skill_cli> fetch https://nextjs.org/docs/... -p context7 -o query="Suspense streaming"
+<skill_cli> op anysearch.sub-domains -o domain=academic
+<skill_cli> search "query" -p anysearch -o tag=<tag> -o params='{...}'
+<skill_cli> op tavily.map -o url=https://docs.example.com
+<skill_cli> op tavily.crawl -o url=https://docs.example.com -o limit=10
+<skill_cli> search "agent memory" -p exa -o category="research paper" --quality deep
+<skill_cli> op exa.similar -o url=https://arxiv.org/abs/2601.00001 -o numResults=5
+<skill_cli> op exa.answer -o query="How does RRF ranking work?"
+<skill_cli> search "query" -p deepseek -o ori_question="full original question"
+
+# Status, provider toggles, diagnostics (zero cost)
+<skill_cli> providers [--enabled-only] | op [--all] | config show | config enable/disable <p> | doctor --direct | usage
+```
+
+- **Common `-o` filters**: `-o site=docs.python.org`, `-o lang=zh`, `-o region=cn|global`.
+- **Auto-typed `-o k=v`**: `true`/`false`, ints, floats, and JSON arrays/objects (`-o exclude_domains='["a.com"]'`) parse automatically.
+- **`--raw`**: lightly cleaned vendor JSON (strips icons only, no truncation).
+
+## 4. Exit Codes
+
+`0` ok · `2` 0 results (rephrase or switch provider) · `3` failed (retry another provider or run `doctor --direct`) · `4` auth/balance/disabled/bad input (stop retrying; check `providers`) · `5` paid call blocked (`allow_paid = false` in `config.toml`; omit `-p` to use free providers or inform the user).

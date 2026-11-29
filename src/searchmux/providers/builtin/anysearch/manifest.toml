@@ -1,0 +1,63 @@
+id = "anysearch"
+display_name = "AnySearch"
+capabilities = ["search", "fetch"]
+corpus = "general"
+ops = ["sub-domains"]
+region = "global"
+base_url = "https://api.anysearch.com"
+probe_path = "/v1/sub-domains"
+priority = 10
+
+[auth]
+modes = ["anonymous", "keyed"]
+default = "keyed"
+prefer_free = true
+type = "bearer"
+
+[quota]
+anonymous = "1000/day"
+account = "1000/day"
+consume_order = "paid_first"
+overage = "paid_pack"
+
+[timeouts]
+search = 15.0
+fetch = 20.0
+op = 10.0
+
+[limits]
+max_results = 10
+max_query_chars = 0
+max_url_chars = 0
+
+[safety]
+# Official AnySearch docs warn that HTTP 402 responses may contain auto-generated
+# account/API keys that MUST NOT be logged or returned into model context.
+sensitive_error_statuses = [402]
+
+[pricing]
+currency = "USD"
+unit = "request"
+anonymous_free = true
+list_price = 0.005
+
+[pricing.search]
+base = 0.003
+included = 10
+per_result = 0.0
+per_page = 0.0
+per_token = 0.0
+quality_multipliers = { fast = 1.0, balanced = 1.0, deep = 1.0 }
+
+[pricing.fetch]
+base = 0.0
+included = 0
+per_result = 0.0
+per_page = 0.003
+per_token = 0.0
+
+[pricing.ops.sub-domains]
+base = 0.0
+
+[ops_help]
+sub-domains = "Discover vertical capability tags & params (free; e.g. -o domain=academic)"

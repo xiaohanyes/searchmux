@@ -1,0 +1,69 @@
+id = "exa"
+display_name = "Exa"
+capabilities = ["search", "fetch"]
+corpus = "general"
+ops = ["answer", "similar"]
+region = "global"
+base_url = "https://api.exa.ai"
+probe_path = "/search"
+priority = 30
+
+[auth]
+modes = ["keyed"]
+default = "keyed"
+prefer_free = false
+type = "header"
+header_name = "x-api-key"
+header_prefix = ""
+
+[quota]
+# Starter plan includes $10/month free credits (resets 1st of month, no card required)
+anonymous = ""
+account = "10 USD/month"
+consume_order = "free_first"
+
+[timeouts]
+search = 20.0
+fetch = 20.0
+op = 25.0
+
+[limits]
+max_results = 100
+max_query_chars = 0
+max_url_chars = 0
+
+[safety]
+sensitive_error_statuses = []
+
+[pricing]
+currency = "USD"
+unit = "request"
+anonymous_free = false
+
+[pricing.search]
+# Base $7/1k (auto, includes up to 10 results); lite=$4/1k (fast), deep=$12/1k (deep)
+base = 0.007
+included = 10
+per_result = 0.001
+per_page = 0.0
+per_token = 0.0
+quality_multipliers = { fast = 0.571429, balanced = 1.0, deep = 1.714286 }
+
+[pricing.fetch]
+# $1/1k pages via /contents
+base = 0.0
+included = 0
+per_result = 0.0
+per_page = 0.001
+per_token = 0.0
+
+[pricing.ops.answer]
+# Official rate: $5/1k requests ($0.005/call)
+base = 0.005
+
+[pricing.ops.similar]
+base = 0.007
+
+[ops_help]
+answer = "Direct grounded answer with citations (-o query=\"...\")"
+similar = "Find pages similar to a URL (-o url=https://... [-o numResults=5])"

@@ -1,0 +1,70 @@
+id = "tavily"
+display_name = "Tavily"
+capabilities = ["search", "fetch"]
+corpus = "general"
+ops = ["map", "crawl"]
+region = "global"
+base_url = "https://api.tavily.com"
+probe_path = "/search"
+priority = 20
+
+[auth]
+modes = ["anonymous", "keyed"]
+default = "keyed"
+prefer_free = false
+type = "bearer"
+keyless_headers = { "X-Tavily-Access-Mode" = "keyless" }
+
+[quota]
+anonymous = "1000/month"
+account = "1000/month"
+consume_order = "free_first"
+
+[timeouts]
+search = 20.0
+fetch = 25.0
+op = 25.0
+
+[limits]
+max_results = 20
+max_query_chars = 0
+max_url_chars = 0
+
+[safety]
+sensitive_error_statuses = []
+
+[pricing]
+currency = "USD"
+unit = "credit"
+anonymous_free = true
+
+[pricing.search]
+# $0.008 / credit; basic = 1 credit, advanced (deep) = 2 credits
+base = 0.008
+included = 20
+per_result = 0.0
+per_page = 0.0
+per_token = 0.0
+quota_units_base = 1.0
+quality_multipliers = { fast = 1.0, balanced = 1.0, deep = 2.0 }
+
+[pricing.fetch]
+# 1 credit per 5 successful URLs = $0.0016 / page (0.2 credit/page)
+base = 0.0
+included = 0
+per_result = 0.0
+per_page = 0.0016
+per_token = 0.0
+quota_units_per_page = 0.2
+
+[pricing.ops.map]
+base = 0.008
+quota_units_base = 1.0
+
+[pricing.ops.crawl]
+base = 0.016
+quota_units_base = 2.0
+
+[ops_help]
+map = "Generate site URL map (requires key; -o url=https://... [-o max_depth=2])"
+crawl = "Crawl site pages under a URL (requires key; -o url=https://... [-o limit=10])"

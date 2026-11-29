@@ -1,0 +1,21 @@
+# searchmux Skill 非敏感配置文件（Agent 可安全读取；密钥请填在同目录 credentials.toml）
+
+default_region = "auto"          # "auto" | "cn" | "global"
+allow_paid = false               # 是否允许使用付费调用（false = 仅走免费/免费额度；设为 true 后可用付费源）
+usd_to_cny = 7.2
+state_db = "./state.db"          # 账本、fetch 缓存与探活状态保存在本 Skill 目录内
+
+fetch_cache_ttl_seconds = 3600
+doctor_cache_ttl_seconds = 600
+circuit_breaker_threshold = 3
+circuit_breaker_seconds = 300
+chain_deadline_seconds = 35.0
+
+# 可选：自定义默认搜索/抓取链（留空则自动按「免费优先 → 付费按低价兜底」排序）
+# default_search_chain = ["anysearch", "tavily", "exa", "yuanbao", "deepseek"]
+# default_fetch_chain = ["anysearch", "tavily", "exa", "deepseek"]
+# disabled_providers = []          # 也可用 `searchmux config disable/enable <provider>` 快捷开关
+
+[base_urls]
+# 可选：自定义中转地址
+# deepseek = "https://api.deepseek.com"
