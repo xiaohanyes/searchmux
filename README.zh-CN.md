@@ -52,7 +52,19 @@
 
 ## 快速开始
 
-### 方式一：直接下载预编译 Skill 包（推荐 —— 无需安装 Python）
+### 方式一：发一句话给 AI Agent 自动安装（推荐）
+
+直接复制下面这段指令发给你的 AI Agent（Claude Code、Cursor、Antigravity、Codex、OpenCode 等）：
+
+```text
+帮我安装 searchmux Skill，发布地址：https://github.com/xiaohanyes/searchmux/releases/latest
+1. 检测当前操作系统和架构，下载对应的 Release 压缩包（searchmux-windows-x64.zip / searchmux-macos-arm64.tar.gz / searchmux-linux-x64.tar.gz）。
+2. 解压并把其中的 `searchmux/` 目录（包含独立可执行程序、SKILL.md、config.toml、credentials.toml.example）安装到你的 skills 目录中；macOS/Linux 请确认程序有可执行权限。
+3. 运行 `<skill_dir>/searchmux --version`（Windows 为 `searchmux.exe`）与 `providers` 验证安装成功。
+4. 不要让我把 API Key 发在对话里，安装完成后告诉我 `credentials.toml` 的路径（或 `config set-key` 命令），我自己按需填写即可。
+```
+
+### 方式二：手动下载预编译 Skill 包（无需安装 Python）
 
 1. 前往 **[GitHub Releases](https://github.com/xiaohanyes/searchmux/releases/latest)** 下载对应系统的压缩包（`searchmux-windows-x64.zip`、`searchmux-macos-arm64.tar.gz` 或 `searchmux-linux-x64.tar.gz`）并解压。
 2. **解压即用**（默认自带 `config.toml`，无需 `config init`；不填 Key 也可直接跑免费的 `anysearch`）：
@@ -72,7 +84,7 @@
    ```
 4. **接入 AI Agent Skill**：把解压出来的整个 `searchmux/` 文件夹直接拷进 Agent 的 skills 目录（例如 `~/.claude/skills/searchmux/`）即可。程序会自动绑定同目录下的配置文件和密钥，无需传 `-c`。
 
-### 方式二：从源码本地编译单文件程序 / Python 安装（开发者）
+### 方式三：从源码本地编译单文件程序 / Python 安装（开发者）
 
 需要 Python 3.11+（`searchmux` 本体**零第三方运行时依赖**）：
 

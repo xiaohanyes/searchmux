@@ -52,7 +52,19 @@ All 5 general providers can search any web topic and support `fetch` (except `yu
 
 ## Quick Start
 
-### Option 1: Standalone Release Bundle (Recommended — No Python Needed)
+### Option 1: Ask Your AI Agent to Install It (One Prompt — Recommended)
+
+Copy and send this prompt to your AI coding agent (Claude Code, Cursor, Antigravity, Codex, OpenCode, etc.):
+
+```text
+Install the searchmux skill from https://github.com/xiaohanyes/searchmux/releases/latest:
+1. Detect my OS/architecture and download the matching release archive (searchmux-windows-x64.zip, searchmux-macos-arm64.tar.gz, or searchmux-linux-x64.tar.gz).
+2. Extract the archive so the `searchmux/` folder (containing the standalone binary, SKILL.md, config.toml, and credentials.toml.example) is placed inside your skills directory, and ensure the binary is executable on macOS/Linux.
+3. Verify the installation by running `<skill_dir>/searchmux --version` (or `searchmux.exe --version` on Windows) and `<skill_dir>/searchmux providers`.
+4. Do NOT ask me to paste API keys in chat — just show me the exact path to `credentials.toml` (or the `config set-key` command) so I can add optional keys myself.
+```
+
+### Option 2: Manual Download (Standalone Release Bundle — No Python Needed)
 
 1. Download the archive for your OS from **[GitHub Releases](https://github.com/xiaohanyes/searchmux/releases/latest)** (`searchmux-windows-x64.zip`, `searchmux-macos-arm64.tar.gz`, or `searchmux-linux-x64.tar.gz`) and extract it.
 2. **Ready out of the box** (works immediately with zero API keys via free `anysearch`, no `config init` required):
@@ -72,7 +84,7 @@ All 5 general providers can search any web topic and support `fetch` (except `yu
    ```
 4. **Use as an AI Agent Skill**: Copy the extracted `searchmux/` folder directly into your agent's skills directory (e.g. `~/.claude/skills/searchmux/`). The binary automatically reads `config.toml` and `credentials.toml` next to itself.
 
-### Option 2: Build Standalone Binary Locally / Install from Source
+### Option 3: Build Standalone Binary Locally / Install from Source
 
 Requires Python 3.11+ (`searchmux` itself has **0 third-party runtime dependencies**):
 
