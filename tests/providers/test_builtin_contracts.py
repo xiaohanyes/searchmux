@@ -61,9 +61,11 @@ def test_deepseek_search_content_and_fetch_403_policy_semantics(isolated_env: Pa
 
 def test_anysearch_keyless_402_redaction_and_sub_domains_op(isolated_env: Path) -> None:
     seen_headers: list[dict] = []
+    seen_queries: list[str] = []
 
     def handler(request: HttpRequest) -> HttpResponse:
         seen_headers.append(dict(request.headers))
+        seen_queries.append(request.url.query)
         if request.url.path == "/v1/search":
             return HttpResponse(
                 200,
@@ -76,6 +78,7 @@ def test_anysearch_keyless_402_redaction_and_sub_domains_op(isolated_env: Path) 
                                 "url": "https://example.com/as",
                                 "snippet": "short",
                                 "content": "# Markdown Body",
+                                "published_at": "2026-12-04T08:00:00Z",
                                 "source": "google",
                             }
                         ]
@@ -89,17 +92,26 @@ def test_anysearch_keyless_402_redaction_and_sub_domains_op(isolated_env: Path) 
                 headers={"x-request-id": "any-req-777"},
                 json={"code": 402, "auto_account": "u_1", "api_key": "as_auto_leaked_secret_key"},
             )
+        if request.url.path == "/v1/domains":
+            return HttpResponse(
+                200,
+                json={
+                    "code": 0,
+                    "data": {"domains": [{"domain": "code", "sub_domain_count": 3}]},
+                },
+            )
         if request.url.path == "/v1/sub-domains":
-            return HttpResponse(200, json={"code": 0, "data": {"domains": ["academic", "code.doc"]}})
+            return HttpResponse(200, json={"code": 0, "data": {"domains": ["academic", "code.qa"]}})
         return HttpResponse(404)
 
     rt = make_runtime(isolated_env, handler)
-    # Anonymous search must completely omit Authorization header
+    # Anonymous search must completely omit Authorization header and parse published_at
     s_resp = rt.router.search(SearchRequest(query="hello", use="anysearch", no_key=True))
     assert s_resp.ok is True
     assert s_resp.mode == "anonymous"
     assert s_resp.cost.amount == 0.0
     assert s_resp.results[0].snippet == "short"
+    assert s_resp.results[0].published == "2026-12-04T08:00:00Z"
     assert s_resp.results[0].via == "google"
     assert "authorization" not in {k.lower() for k in seen_headers[0]}
 
@@ -111,11 +123,28 @@ def test_anysearch_keyless_402_redaction_and_sub_domains_op(isolated_env: Path) 
     assert "as_auto_leaked_secret_key" not in serialized
     assert "any-req-777" in serialized
 
-    # Vendor op: anysearch.sub-domains (zero cost)
-    op_resp = rt.router.execute_op(OpRequest(provider="anysearch", op="sub-domains", params={"domain": "academic"}, no_key=True))
+    # Vendor op: anysearch.domains (zero cost, no params)
+    dom_resp = rt.router.execute_op(OpRequest(provider="anysearch", op="domains", params={}, no_key=True))
+    assert dom_resp.ok is True
+    assert dom_resp.cost.amount == 0.0
+    assert dom_resp.data == {"domains": [{"domain": "code", "sub_domain_count": 3}]}
+    assert seen_queries[-1] == ""
+
+    # Vendor op: anysearch.sub-domains (zero cost, repeated domain query params)
+    op_resp = rt.router.execute_op(
+        OpRequest(provider="anysearch", op="sub-domains", params={"domain": "code,finance"}, no_key=True)
+    )
     assert op_resp.ok is True
     assert op_resp.cost.amount == 0.0
-    assert op_resp.data == {"domains": ["academic", "code.doc"]}
+    assert op_resp.data == {"domains": ["academic", "code.qa"]}
+    assert seen_queries[-1] == "domain=code&domain=finance"
+
+    # Also accepts JSON array for domain param
+    op_resp2 = rt.router.execute_op(
+        OpRequest(provider="anysearch", op="sub-domains", params={"domain": '["academic","code"]'}, no_key=True)
+    )
+    assert op_resp2.ok is True
+    assert seen_queries[-1] == "domain=academic&domain=code"
 
 
 def test_tavily_keyless_quality_depth_extract_and_map_op(isolated_env: Path) -> None:

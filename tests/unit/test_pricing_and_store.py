@@ -52,10 +52,11 @@ def test_builtin_provider_pricing_matches_research_doc(tmp_path: Path) -> None:
     assert tv_fetch.catalog_amount == 0.0016
     assert round((tv_basic.catalog_amount or 0) + (tv_fetch.catalog_amount or 0), 4) == 0.0096
 
-    # AnySearch: anonymous is $0; keyed paid_first is $0.003; op sub-domains is $0
+    # AnySearch: anonymous is $0; keyed paid_first is $0.003; op domains/sub-domains are $0
     any_m = reg.get("anysearch").manifest
     assert estimate_cost(any_m, operation="search", mode="anonymous", results=5, store=store).amount == 0.0
     assert estimate_cost(any_m, operation="search", mode="keyed", results=5, store=store).amount == 0.003
+    assert estimate_cost(any_m, operation="op", op_name="domains", mode="keyed", store=store).amount == 0.0
     assert estimate_cost(any_m, operation="op", op_name="sub-domains", mode="keyed", store=store).amount == 0.0
 
 

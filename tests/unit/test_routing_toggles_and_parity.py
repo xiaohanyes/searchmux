@@ -116,7 +116,7 @@ def test_auto_mode_demotes_exhausted_free_provider_and_falls_back_on_401_402(iso
     assert calls == ["api.anysearch.com", "api.tavily.com"]
     assert any("balance_error" in w and "auto mode" in w for w in resp.warnings)
 
-    # Once AnySearch's daily 1000/day anonymous quota is exhausted, auto demotes it behind still-free Tavily!
+    # Once AnySearch's daily 20/day anonymous quota is exhausted, auto demotes it behind still-free Tavily!
     calls.clear()
     rt.store.record_usage(
         provider="anysearch",
@@ -126,7 +126,7 @@ def test_auto_mode_demotes_exhausted_free_provider_and_falls_back_on_401_402(iso
         latency_ms=100,
         cost_amount=0.0,
         cost_currency="USD",
-        quota_units=1000.0,
+        quota_units=20.0,
     )
     resp2 = rt.router.search(SearchRequest(query="新闻"))
     assert resp2.ok is True

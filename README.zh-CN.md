@@ -24,7 +24,7 @@
 
 - **`search`**：全网检索（或通过 Context7 查官方文档）→ 统一结构化 JSON（`title`、`url`、`snippet`、`published`、`score`）。
 - **`fetch`**：单页或批量抓取网页 → 返回服务商原生完整 Markdown（自动合并批量请求 + 本地 SQLite 缓存，不做人为长度截断）。
-- **`op`**：按需调用各家超出搜索/抓取的专属端点（`sub-domains`、`map`、`crawl`、`answer`、`similar`）。
+- **`op`**：按需调用各家超出搜索/抓取的专属端点（`domains`、`sub-domains`、`map`、`crawl`、`answer`、`similar`）。
 
 ### 核心特性
 
@@ -41,7 +41,7 @@
 
 | 服务商 | 免费额度 / 价格 | 网页抓取 | 专属能力 (`searchmux op`) | 额外擅长方向 |
 |---|---|:---:|---|---|
-| **`anysearch`** | **1,000 次/天免费** *（每日刷新）* | 支持 | `anysearch.sub-domains` *（免费）* | 23 个结构化垂类数据源（学术、金融、CVE、代码、航班等） |
+| **`anysearch`** | **无 Key 20 次/天** *（免费 Key 1,000 次/天；Pro 余额优先扣费，带 Key 调用需 `allow_paid = true`）* | 支持 | `anysearch.domains`、`anysearch.sub-domains` *（免费）* | 17 个结构化垂类数据源（学术、金融、CVE、代码、航班等） |
 | **`tavily`** | **1,000 credits/月免费** *（超出 `$0.008`/cr）* | 支持 *（批量）* | `tavily.map`、`tavily.crawl` | 重 JS 页面提取、整站 Map → Crawl、`topic=news`、`include_answer` |
 | **`exa`** | **`$10`/月免费池** *（超出 `$0.004–$0.012`）* | 支持 *（批量）* | `exa.answer`、`exa.similar` | 语义/神经排序、类别过滤、按 URL 找相似页、带引用问答 |
 | **`yuanbao`** | **2,000 次/月免费** *（超出 `¥0.02`）* | — | — | 直连 REST 极速响应（`~350ms`）、中文/微信生态、实时垂直卡片（`Mode=1`）、自动 UTM 去重 |
@@ -119,7 +119,8 @@ uv tool install .    # 或：pip install .
 
 # 查看或调用厂商专属能力
 .\searchmux.exe op
-.\searchmux.exe op anysearch.sub-domains -o domain=academic
+.\searchmux.exe op anysearch.domains
+.\searchmux.exe op anysearch.sub-domains -o domain=code,academic
 .\searchmux.exe op tavily.map -o url=https://docs.example.com
 .\searchmux.exe op tavily.crawl -o url=https://docs.example.com -o limit=10
 .\searchmux.exe op exa.answer -o query="How does RRF ranking work?"

@@ -16,7 +16,7 @@ Exit: 0=ok  2=empty  3=failed  4=auth/balance/disabled/input  5=paid_disabled
 Default: omit -p -> auto tries enabled FREE quotas first (anysearch->tavily->exa->yuanbao).
 
 Providers (free/cost | additional strengths):
-  anysearch 1000/day free    +23 structured verticals (op:sub-domains)
+  anysearch 20/day keyless   1000/day key; +17 verticals (op:domains,sub-domains)
   tavily    1000 cr/mo free  +JS batch fetch, site map/crawl (op:map,crawl)
   exa       $10/mo free      +semantic/category, similar/answer (op:answer,similar)
   yuanbao   2000/mo free     +fast REST, CN/WeChat, live cards Mode=1 (search only)

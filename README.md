@@ -24,7 +24,7 @@ Connecting an AI agent to 5–6 web search and extraction APIs via separate MCP 
 
 - **`search`**: Query the web (or official docs via Context7) → structured JSON (`title`, `url`, `snippet`, `published`, `score`).
 - **`fetch`**: Extract one or more URLs → provider-native full Markdown (automatic batching + local SQLite cache, zero artificial truncation).
-- **`op`**: Opt-in access to vendor-specific capabilities beyond search/fetch (`sub-domains`, `map`, `crawl`, `answer`, `similar`).
+- **`op`**: Opt-in access to vendor-specific capabilities beyond search/fetch (`domains`, `sub-domains`, `map`, `crawl`, `answer`, `similar`).
 
 ### Highlights
 
@@ -41,7 +41,7 @@ All 5 general providers can search any web topic and support `fetch` (except `yu
 
 | Provider | Quota / Pricing | Fetch | Extra Ops (`searchmux op`) | Additional Strengths |
 |---|---|:---:|---|---|
-| **`anysearch`** | **1,000/day free** *(daily reset)* | Yes | `anysearch.sub-domains` *(free)* | 23 structured vertical domains (academic, finance, CVEs, code, flights) |
+| **`anysearch`** | **20/day keyless** *(1,000/day w/ free key; Pro pack deducts paid first → keyed needs `allow_paid = true`)* | Yes | `anysearch.domains`, `anysearch.sub-domains` *(free)* | 17 structured vertical domains (academic, finance, CVEs, code, flights) |
 | **`tavily`** | **1,000 credits/mo free** *(then `$0.008`/cr)* | Yes *(batch)* | `tavily.map`, `tavily.crawl` | JS-heavy extraction, site Map → Crawl, `topic=news`, `include_answer` |
 | **`exa`** | **`$10`/mo free** *(then `$0.004–$0.012`)* | Yes *(batch)* | `exa.answer`, `exa.similar` | Semantic/neural ranking, category filters, similar pages, cited Q&A |
 | **`yuanbao`** | **2,000/mo free** *(then `¥0.02`)* | — | — | Fast direct REST (`~350ms`), CN/WeChat coverage, live vertical cards (`Mode=1`), automatic UTM dedup |
@@ -119,7 +119,8 @@ uv tool install .    # or: pip install .
 
 # List or run provider-specific ops
 .\searchmux.exe op
-.\searchmux.exe op anysearch.sub-domains -o domain=academic
+.\searchmux.exe op anysearch.domains
+.\searchmux.exe op anysearch.sub-domains -o domain=code,academic
 .\searchmux.exe op tavily.map -o url=https://docs.example.com
 .\searchmux.exe op tavily.crawl -o url=https://docs.example.com -o limit=10
 .\searchmux.exe op exa.answer -o query="How does RRF ranking work?"

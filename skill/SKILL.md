@@ -25,7 +25,7 @@ All 5 general providers can search any web topic and support `fetch` (except `yu
 
 | Provider | Free / Cost | Additional Strengths & Notes |
 |---|---|---|
-| `anysearch` | **1,000/day free** (daily reset) | 23 structured vertical domains (stocks, CVEs, DOIs, patents, flights, code): run free `op anysearch.sub-domains -o domain=<d>` first to get `tag` & `params`. *No `--recency`.* |
+| `anysearch` | **20/day keyless**; **1,000/day w/ free key** *(Pro pack uses paid first -> needs `allow_paid = true` for keyed)* | 17 structured vertical domains (stocks, CVEs, DOIs, patents, flights, code `doc`/`qa`/`snippet`): run free `op anysearch.domains` then `op anysearch.sub-domains -o domain=code,finance` to get `tag` & `params`. *No `--recency`.* |
 | `tavily` | **1,000 cr/mo free** (then \$0.008/cr) | Strong JS-heavy page fetch (retry `-o extract_depth=advanced` if needed; add `-o query="..."` only for targeted chunks on long pages) and **Map → Crawl** (`op tavily.map` before `op tavily.crawl`, key required). Also supports `-o topic=news`, `-o include_answer=true` (`meta.answer`). |
 | `exa` | **\$10/mo free** (then \$0.004–\$0.012; fetch \$0.001) | Semantic/neural ranking, `-o category="research paper"\|"company"\|"github"\|"news"`, `op exa.similar` (pages similar to a URL), and `op exa.answer` (\$0.005, cited Q&A). |
 | `yuanbao` | **2,000/mo free** (then ¥0.02) | Fast direct REST search; Chinese & WeChat/Tencent coverage; live vertical cards (weather/stocks/FX/gold) via `-o Mode=1` (`0` web, `2` mixed); industry filter `-o Industry=gov\|news\|acad\|finance`. **Search only (no `fetch`) — omit `-p` to fetch its URLs.** |
@@ -42,7 +42,8 @@ All 5 general providers can search any web topic and support `fetch` (except `yu
 # Provider-specific features
 <skill_cli> search "App Router streaming" -p context7 -o library=next.js -o version=15.0.0
 <skill_cli> fetch https://nextjs.org/docs/... -p context7 -o query="Suspense streaming"
-<skill_cli> op anysearch.sub-domains -o domain=academic
+<skill_cli> op anysearch.domains
+<skill_cli> op anysearch.sub-domains -o domain=code,academic
 <skill_cli> search "query" -p anysearch -o tag=<tag> -o params='{...}'
 <skill_cli> op tavily.map -o url=https://docs.example.com
 <skill_cli> op tavily.crawl -o url=https://docs.example.com -o limit=10

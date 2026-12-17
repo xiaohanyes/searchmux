@@ -63,12 +63,19 @@ def test_cli_guide_providers_ops_search_fetch_and_usage(isolated_env: Path) -> N
     p_data = json.loads(p_res.output)
     assert p_data["ok"] is True and p_data["count"] == 6
 
-    # 3. searchmux op (no args) lists all 5 vendor ops
+    # 3. searchmux op (no args) lists all 6 vendor ops
     ops_res = runner.invoke(cli, ["op"], obj=rt)
     assert ops_res.exit_code == 0
     ops_data = json.loads(ops_res.output)
     op_names = {item["op"] for item in ops_data["ops"]}
-    assert op_names == {"anysearch.sub-domains", "tavily.map", "tavily.crawl", "exa.answer", "exa.similar"}
+    assert op_names == {
+        "anysearch.domains",
+        "anysearch.sub-domains",
+        "tavily.map",
+        "tavily.crawl",
+        "exa.answer",
+        "exa.similar",
+    }
 
     # 4. searchmux search with slim -p (single=pin), -n, --free, -o site=...
     s_res = runner.invoke(cli, ["search", "test query", "-p", "anysearch", "-n", "3", "--free", "-o", "site=python.org"], obj=rt)

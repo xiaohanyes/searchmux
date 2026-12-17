@@ -2,10 +2,10 @@ id = "anysearch"
 display_name = "AnySearch"
 capabilities = ["search", "fetch"]
 corpus = "general"
-ops = ["sub-domains"]
+ops = ["domains", "sub-domains"]
 region = "global"
 base_url = "https://api.anysearch.com"
-probe_path = "/v1/sub-domains"
+probe_path = "/v1/domains"
 priority = 10
 
 [auth]
@@ -15,14 +15,15 @@ prefer_free = true
 type = "bearer"
 
 [quota]
-anonymous = "1000/day"
+anonymous = "20/day"
 account = "1000/day"
+# Official billing rule: Pro credit packs are deducted before the account's 1,000/day free quota.
 consume_order = "paid_first"
 overage = "paid_pack"
 
 [timeouts]
 search = 15.0
-fetch = 20.0
+fetch = 30.0
 op = 10.0
 
 [limits]
@@ -31,8 +32,7 @@ max_query_chars = 0
 max_url_chars = 0
 
 [safety]
-# Official AnySearch docs warn that HTTP 402 responses may contain auto-generated
-# account/API keys that MUST NOT be logged or returned into model context.
+# Defense-in-depth: suppress HTTP 402 bodies in case legacy/upstream responses ever include credentials.
 sensitive_error_statuses = [402]
 
 [pricing]
@@ -56,8 +56,12 @@ per_result = 0.0
 per_page = 0.003
 per_token = 0.0
 
+[pricing.ops.domains]
+base = 0.0
+
 [pricing.ops.sub-domains]
 base = 0.0
 
 [ops_help]
-sub-domains = "Discover vertical capability tags & params (free; e.g. -o domain=academic)"
+domains = "List all top-level vertical domains & capability counts (free, no params)"
+sub-domains = "Discover vertical capability tags & params (free; e.g. -o domain=code,finance)"

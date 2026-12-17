@@ -1,4 +1,4 @@
-"""AnySearch official API adapter (/v1/search, /v1/extract, /v1/sub-domains)."""
+"""AnySearch official API adapter (/v1/search, /v1/extract, /v1/domains, /v1/sub-domains)."""
 
 from __future__ import annotations
 
@@ -134,13 +134,14 @@ class AnySearchAdapter(BaseAdapter):
                 snippet = str(row.get("content"))[:300]
             score_raw = row.get("score")
             via_raw = row.get("source") or row.get("engine") or row.get("via")
+            published_raw = row.get("published_at") or row.get("published")
             items.append(
                 SearchItem(
                     provider=self.id,
                     title=str(row.get("title") or ""),
                     url=url,
                     snippet=snippet,
-                    published=str(row["published"]) if row.get("published") else None,
+                    published=str(published_raw) if published_raw else None,
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=str(via_raw) if via_raw else None,
                 )
@@ -206,9 +207,37 @@ class AnySearchAdapter(BaseAdapter):
         timeout: float,
         client_factory: HttpClientFactory,
     ) -> tuple[Any, list[str]]:
+        if req.op == "domains":
+            resp = self.send(
+                client_factory,
+                "GET",
+                "/v1/domains",
+                mode=mode,
+                operation="op:domains",
+                timeout=timeout,
+                direct=req.direct,
+            )
+            data = parse_json_response(resp, provider=self.id)
+            req_id = resp.headers.get("x-request-id") or resp.headers.get("request-id")
+            self._check_api_code(data, "op:domains", mode=mode, request_id=req_id)
+            return data.get("data", data), []
+
         if req.op != "sub-domains":
             return super().execute_op(req, mode=mode, timeout=timeout, client_factory=client_factory)
-        params = {k: str(v) for k, v in req.params.items()}
+
+        params: dict[str, Any] = {}
+        for k, v in req.params.items():
+            if k == "domain":
+                parsed = parse_opt_value(v)
+                if isinstance(parsed, (list, tuple)):
+                    domains = [str(item).strip() for item in parsed if str(item).strip()]
+                else:
+                    domains = [part.strip() for part in str(parsed).split(",") if part.strip()]
+                if domains:
+                    params[k] = domains if len(domains) > 1 else domains[0]
+            else:
+                params[k] = str(v)
+
         resp = self.send(
             client_factory,
             "GET",
