@@ -29,7 +29,7 @@
 ### 核心特性
 
 - **零安装开箱即用**：直接从 GitHub Releases 下载对应系统的压缩包——**无需装 Python、无需 `uv`/`pip`、无需 `config init`**，解压后填上 Key（甚至不填也能先跑免费档）直接运行。
-- **带 Key 免费优先与可配优先级**：默认省略 `-p` 时，若 `config.toml` 配置了 `provider_priority` 则按配置顺序优先尝试；留空则自动优先使用已配置 Key 的免费额度（`keenable` → `anysearch` → `tavily` → `exa` → `yuanbao`），再回退到无 Key 免费源（`keenable` → `anysearch` → `tavily`），遇限流/超时/异常自动无感切换。
+- **带 Key 免费优先与可配优先级**：默认省略 `-p` 时，若 `config.toml` 配置了 `provider_priority` 则按配置顺序优先尝试；留空则自动优先使用已配置 Key 的免费额度（`keenable` → `exa` → `yuanbao` → `tavily` → `anysearch`，英文/非中文查询自动将国际源排在 `yuanbao` 之前），再回退到无 Key 免费源（`keenable` → `tavily` → `anysearch`），遇限流/超时/异常自动无感切换。
 - **人类掌控的付费开关**：默认 `allow_paid = false`（在 `config.toml` 中控制），所有付费调用发请求前直接拦截（退出码 `5`），Agent 无法通过命令行参数绕过。
 - **自绑定与安全边界**：可执行程序自动绑定同目录下的 `config.toml`、隔离密钥文件 `credentials.toml`（零环境变量）与 `state.db`，自动对所有输出脱敏，且 `fetch` 默认拦截私网/回环防 SSRF。
 
@@ -158,7 +158,7 @@ searchmux/
 
 ## 自动路由与付费控制
 
-1. **自定义优先级与带 Key 免费优先**：省略 `-p` 时，自动跳过已禁用服务商与文档专用的 `context7`。若 `config.toml` 配置了 `provider_priority`（或更细粒度的 `default_search_chain` / `default_fetch_chain`），优先按所列顺序尝试；否则优先使用已在 `credentials.toml` 配置 Key 且有免费额度的服务商（`keenable` → `anysearch` → `tavily` → `exa` → `yuanbao`），其次使用无 Key 免费源（`keenable` → `anysearch` → `tavily`）。
+1. **自定义优先级与带 Key 免费优先**：省略 `-p` 时，自动跳过已禁用服务商与文档专用的 `context7`。若 `config.toml` 配置了 `provider_priority`（或更细粒度的 `default_search_chain` / `default_fetch_chain`），优先按所列顺序尝试；否则优先使用已在 `credentials.toml` 配置 Key 且有免费额度的服务商（`keenable` → `exa` → `yuanbao` → `tavily` → `anysearch`，非中文查询自动将国际源排在 `yuanbao` 之前），其次使用无 Key 免费源（`keenable` → `tavily` → `anysearch`）。
 2. **付费开关隔离**：仅当用户在 `config.toml` 手动开启 `allow_paid = true` 时，才允许付费源（如 `deepseek` 或超出免费额度后按低价兜底）；传 `--free` 可在单次调用中强制仅走免费。
 3. **容错回退**：遇 429、5xx、超时、网络错误、0 结果或 `auto` 模式下单家 401/402 自动切换下一家；单家硬 pin（`-p X`）绝不静默切换。
 

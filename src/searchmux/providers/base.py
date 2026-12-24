@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from abc import ABC
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import re
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 from searchmux.core.http import HttpClientFactory, HttpResponse, request_json
 from searchmux.core.models import (
@@ -63,6 +66,133 @@ def result_container(payload: Any, path: str, *, provider: str) -> list[Any]:
 _NOISE_KEYS = frozenset({"site_icon", "siteIcon", "favicon", "favicons", "images", "pics"})
 _INT_RE = re.compile(r"^-?(?:0|[1-9]\d*)$")
 _FLOAT_RE = re.compile(r"^-?(?:0|[1-9]\d*)\.\d+$")
+_DATE_ONLY_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$")
+_SLASH_DATETIME_RE = re.compile(
+    r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$"
+)
+_GOOGLE_HOST_RE = re.compile(r"(?:^|\.)google\.[a-z.]+$", re.IGNORECASE)
+_GOOGLE_REDIRECT_PATHS = frozenset({"/goto", "/url"})
+
+_ANTIBOT_MAX_CHARS = 2500
+_ANTIBOT_TITLE_MARKERS = (
+    "安全验证",
+    "请进行安全验证",
+    "人机验证",
+    "访问验证",
+    "just a moment...",
+    "attention required! | cloudflare",
+    "verify you are human",
+    "are you a robot",
+    "robot or human",
+    "checking your browser",
+    "ddos-guard",
+)
+_ANTIBOT_CONTENT_MARKERS = (
+    "zhihu.com/account/unhuman",
+    "系统监测到您的网络环境存在异常",
+    "enable javascript and cookies to continue",
+    "verify you are human by completing the action",
+    "checking if the site connection is secure",
+    "please verify you are a human",
+    "cf-browser-verification",
+    "access to this page has been denied",
+    "performing security verification",
+)
+
+
+def normalize_published_date(raw: Any, *, default_tz: timezone | None = None) -> str | None:
+    """Normalize provider publish timestamps into consistent ISO 8601 strings (or None)."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+
+    m_date = _DATE_ONLY_RE.match(text)
+    if m_date:
+        try:
+            y, mo, d = int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3))
+            dt = datetime(y, mo, d)
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            return text
+
+    m_slash = _SLASH_DATETIME_RE.match(text)
+    if m_slash:
+        try:
+            y, mo, d = int(m_slash.group(1)), int(m_slash.group(2)), int(m_slash.group(3))
+            hh, mm = int(m_slash.group(4)), int(m_slash.group(5))
+            ss = int(m_slash.group(6) or 0)
+            dt = datetime(y, mo, d, hh, mm, ss, tzinfo=default_tz)
+            if dt.tzinfo == timezone.utc:
+                return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            return dt.isoformat(timespec="seconds")
+        except ValueError:
+            return text
+
+    # Standard ISO 8601 (including trailing 'Z' and fractional '.000Z')
+    try:
+        iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.fromisoformat(iso_candidate)
+        if dt.tzinfo is None and default_tz is not None:
+            dt = dt.replace(tzinfo=default_tz)
+        dt = dt.replace(microsecond=0)
+        if dt.tzinfo is not None and dt.utcoffset() == timezone.utc.utcoffset(None):
+            return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return dt.isoformat(timespec="seconds")
+    except ValueError:
+        pass
+
+    # RFC 2822 / HTTP-date (e.g. Tavily topic=news: "Wed, 23 Dec 2026 00:00:00 GMT")
+    try:
+        dt = parsedate_to_datetime(text)
+        dt = dt.replace(microsecond=0)
+        if dt.tzinfo is not None and dt.utcoffset() == timezone.utc.utcoffset(None):
+            return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return dt.isoformat(timespec="seconds")
+    except (TypeError, ValueError, IndexError):
+        return text
+
+
+def sanitize_search_url(url: str) -> tuple[str | None, bool]:
+    """Unwrap resolvable redirect URLs or drop opaque/unresolvable redirect wrappers.
+
+    Returns (cleaned_url_or_none, was_redirect_wrapper).
+    """
+    cleaned = url.strip()
+    if not cleaned:
+        return None, False
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return cleaned, False
+    host = (parts.hostname or "").lower()
+    path = (parts.path or "").rstrip("/").lower()
+    if _GOOGLE_HOST_RE.search(host) and path in _GOOGLE_REDIRECT_PATHS:
+        params = dict(parse_qsl(parts.query, keep_blank_values=False))
+        target = (params.get("url") or params.get("q") or "").strip()
+        if target.startswith(("http://", "https://")):
+            return target, True
+        return None, True
+    return cleaned, False
+
+
+def detect_antibot_challenge(title: str, content: str, url: str = "") -> str | None:
+    """Detect short anti-bot / CAPTCHA / security-verification interstitial pages."""
+    body = content.strip()
+    if not body or len(body) >= _ANTIBOT_MAX_CHARS:
+        return None
+    low_title = title.strip().lower()
+    low_body = body.lower()
+    low_url = url.strip().lower()
+
+    for marker in _ANTIBOT_TITLE_MARKERS:
+        if marker in low_title:
+            return f"anti-bot/verification challenge page detected (title matches '{marker}')"
+    for marker in _ANTIBOT_CONTENT_MARKERS:
+        if marker in low_body or marker in low_url:
+            return f"anti-bot/verification challenge page detected (matched '{marker}')"
+    return None
 
 
 def parse_opt_value(value: Any) -> Any:

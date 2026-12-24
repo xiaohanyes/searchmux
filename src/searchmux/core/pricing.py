@@ -44,6 +44,15 @@ def parse_quota(spec: str) -> tuple[float, str] | None:
     return parsed[0], parsed[1]
 
 
+def quota_unit_for_manifest(manifest: ProviderManifest) -> str:
+    """Return human-readable unit for ledger `quota_units` (e.g. 'USD', 'credit', or 'request')."""
+    if manifest.quota.account:
+        parsed = parse_quota_spec(manifest.quota.account)
+        if parsed is not None and parsed[2] is not None:
+            return parsed[2]
+    return manifest.pricing.unit or "request"
+
+
 def compute_tier_cost(
     tier: PricingTier,
     *,

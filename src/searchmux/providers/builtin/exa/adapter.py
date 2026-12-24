@@ -19,6 +19,7 @@ from searchmux.core.models import (
 from searchmux.providers.base import (
     BaseAdapter,
     clean_raw_payload,
+    normalize_published_date,
     parse_json_response,
     parse_opt_value,
     result_container,
@@ -141,7 +142,7 @@ class ExaAdapter(BaseAdapter):
                     title=str(row.get("title") or ""),
                     url=url,
                     snippet=snippet,
-                    published=str(published) if published else None,
+                    published=normalize_published_date(published),
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=None,
                     content=content_out,

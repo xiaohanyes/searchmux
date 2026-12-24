@@ -72,6 +72,11 @@ def test_auto_mode_prefers_keyed_free_then_keyless_free_over_paid(isolated_env: 
                 200,
                 json={"results": [{"title": "Free Keyed Exa", "url": "https://e.com", "highlights": ["ok"]}]},
             )
+        if request.url.host == "api.tavily.com":
+            return HttpResponse(
+                200,
+                json={"results": [{"title": "Free Tavily", "url": "https://t.com", "content": "ok"}]},
+            )
         if request.url.host == "api.anysearch.com":
             return HttpResponse(
                 200,
@@ -84,8 +89,8 @@ def test_auto_mode_prefers_keyed_free_then_keyless_free_over_paid(isolated_env: 
             )
         return HttpResponse(404)
 
-    # 1. With DeepSeek (paid) + AnySearch (keyed free, priority 10) + Exa (keyed free, priority 30) AND allow_paid=True:
-    # auto MUST pick keyed free AnySearch (#2 overall, ahead of Exa and paid DeepSeek)!
+    # 1. With DeepSeek (paid) + Exa (keyed free, priority 10) + AnySearch (keyed free, priority 35) AND allow_paid=True:
+    # auto MUST pick keyed free Exa (#2 overall, ahead of AnySearch and paid DeepSeek)!
     rt = make_runtime(
         isolated_env,
         handler,
@@ -94,13 +99,13 @@ def test_auto_mode_prefers_keyed_free_then_keyless_free_over_paid(isolated_env: 
     )
     resp = rt.router.search(SearchRequest(query="hello"))
     assert resp.ok is True
-    assert resp.provider == "anysearch"
+    assert resp.provider == "exa"
     assert resp.mode == "keyed"
     assert resp.cost.amount == 0.0
-    assert calls == [("api.anysearch.com", "Bearer as-key-123")]
+    assert calls == [("api.exa.ai", "exa-key-123")]
 
     # 2. Without any keyed free providers (only paid DeepSeek):
-    # auto still picks free anonymous AnySearch (keenable disabled) over paid DeepSeek!
+    # auto still picks free anonymous Tavily (keenable disabled, priority 25 < anysearch 35) over paid DeepSeek!
     calls.clear()
     rt_anon = make_runtime(
         isolated_env,
@@ -110,10 +115,10 @@ def test_auto_mode_prefers_keyed_free_then_keyless_free_over_paid(isolated_env: 
     )
     resp2 = rt_anon.router.search(SearchRequest(query="hello"))
     assert resp2.ok is True
-    assert resp2.provider == "anysearch"
+    assert resp2.provider == "tavily"
     assert resp2.mode == "anonymous"
     assert resp2.cost.amount == 0.0
-    assert calls == [("api.anysearch.com", None)]
+    assert calls == [("api.tavily.com", None)]
 
 
 def test_auto_mode_demotes_exhausted_free_provider_and_falls_back_on_401_402(isolated_env: Path) -> None:
@@ -121,16 +126,16 @@ def test_auto_mode_demotes_exhausted_free_provider_and_falls_back_on_401_402(iso
 
     def handler(request: HttpRequest) -> HttpResponse:
         calls.append(request.url.host)
-        if request.url.host == "api.anysearch.com":
-            return HttpResponse(402, text="quota exceeded")
         if request.url.host == "api.tavily.com":
+            return HttpResponse(402, text="quota exceeded")
+        if request.url.host == "api.anysearch.com":
             return HttpResponse(
                 200,
-                json={"results": [{"title": "Tavily Rescue", "url": "https://t.com", "content": "ok"}]},
+                json={"code": 0, "data": {"results": [{"title": "AnySearch Rescue", "url": "https://a.com", "snippet": "ok"}]}},
             )
         return HttpResponse(404)
 
-    # With keenable disabled and no keys configured, keyless order is anysearch -> tavily; 402 on anysearch falls back to tavily
+    # With keenable disabled and no keys configured, keyless order is tavily -> anysearch; 402 on tavily falls back to anysearch
     rt = make_runtime(
         isolated_env,
         handler,
@@ -138,27 +143,27 @@ def test_auto_mode_demotes_exhausted_free_provider_and_falls_back_on_401_402(iso
     )
     resp = rt.router.search(SearchRequest(query="新闻"))
     assert resp.ok is True
-    assert resp.provider == "tavily"
-    assert calls == ["api.anysearch.com", "api.tavily.com"]
+    assert resp.provider == "anysearch"
+    assert calls == ["api.tavily.com", "api.anysearch.com"]
     assert any("balance_error" in w and "auto mode" in w for w in resp.warnings)
 
-    # Once AnySearch's daily 20/day anonymous quota is exhausted, auto demotes it behind still-free Tavily!
+    # Once Tavily's monthly 1000/month anonymous quota is exhausted, auto demotes it behind still-free AnySearch!
     calls.clear()
     rt.store.record_usage(
-        provider="anysearch",
+        provider="tavily",
         op="search",
         mode="anonymous",
         ok=True,
         latency_ms=100,
         cost_amount=0.0,
         cost_currency="USD",
-        quota_units=20.0,
+        quota_units=1000.0,
     )
     resp2 = rt.router.search(SearchRequest(query="新闻"))
     assert resp2.ok is True
-    assert resp2.provider == "tavily"
+    assert resp2.provider == "anysearch"
     assert resp2.cost.amount == 0.0
-    assert calls == ["api.tavily.com"]
+    assert calls == ["api.anysearch.com"]
 
 
 def test_enable_and_disable_provider_enforced_across_cli_and_router(isolated_env: Path) -> None:
@@ -471,12 +476,12 @@ def test_keyed_first_and_keenable_default_priority_in_auto_mode(isolated_env: Pa
     assert r2.ok and r2.provider == "keenable" and r2.mode == "keyed"
     assert calls == [("api.keenable.ai", "/v1/search")]
 
-    # 4. AnySearch + Tavily keys (no Keenable key) -> keyed AnySearch (#2, priority 10) beats keyed Tavily (20) and keyless Keenable!
+    # 4. AnySearch + Tavily keys (no Keenable/Exa key) -> keyed Tavily (priority 25) beats keyed AnySearch (35) and keyless Keenable!
     calls.clear()
-    rt_as = make_runtime(isolated_env, handler, keys={"anysearch": "as_k", "tavily": "tvly_k"})
-    r3 = rt_as.router.search(SearchRequest(query="q"))
-    assert r3.ok and r3.provider == "anysearch" and r3.mode == "keyed"
-    assert calls == [("api.anysearch.com", "/v1/search")]
+    rt_tv = make_runtime(isolated_env, handler, keys={"anysearch": "as_k", "tavily": "tvly_k"})
+    r3 = rt_tv.router.search(SearchRequest(query="q"))
+    assert r3.ok and r3.provider == "tavily" and r3.mode == "keyed"
+    assert calls == [("api.tavily.com", "/search")]
 
 
 def test_configurable_provider_priority_in_config_toml_and_cli(isolated_env: Path) -> None:

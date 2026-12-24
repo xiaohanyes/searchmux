@@ -6,7 +6,7 @@ ops = ["domains", "sub-domains"]
 region = "global"
 base_url = "https://api.anysearch.com"
 probe_path = "/v1/domains"
-priority = 10
+priority = 35
 
 [auth]
 modes = ["anonymous", "keyed"]

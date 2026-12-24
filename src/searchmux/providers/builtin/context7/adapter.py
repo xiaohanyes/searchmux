@@ -16,6 +16,7 @@ from searchmux.core.models import (
 from searchmux.providers.base import (
     BaseAdapter,
     clean_raw_payload,
+    normalize_published_date,
     parse_json_response,
 )
 
@@ -35,7 +36,7 @@ def _format_code_snippet(row: dict[str, Any]) -> tuple[str, str, str, str | None
         lang = str(block.get("language") or row.get("codeLanguage") or "").strip()
         parts.append(f"```{lang}\n{code}\n```")
     body = "\n\n".join(parts)
-    published = str(row["generationDate"]) if row.get("generationDate") else None
+    published = normalize_published_date(row.get("generationDate"))
     return title, url, body, published
 
 

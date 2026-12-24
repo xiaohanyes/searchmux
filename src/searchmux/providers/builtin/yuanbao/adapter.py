@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta, timezone
 import json
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -13,7 +14,15 @@ from searchmux.core.models import (
     SearchItem,
     SearchRequest,
 )
-from searchmux.providers.base import BaseAdapter, clean_raw_payload, parse_json_response, parse_opt_value
+from searchmux.providers.base import (
+    BaseAdapter,
+    clean_raw_payload,
+    normalize_published_date,
+    parse_json_response,
+    parse_opt_value,
+)
+
+_CST = timezone(timedelta(hours=8))
 
 ALLOWED_CNT = (10, 20, 30, 40, 50)
 PAGE_CONTAINER_KEYS = ("Pages", "pages", "Results", "results", "Data", "data")
@@ -234,7 +243,7 @@ class YuanbaoAdapter(BaseAdapter):
                     title=str(page.get("title") or ""),
                     url=url,
                     snippet=snippet_out,
-                    published=str(page["date"]) if page.get("date") else None,
+                    published=normalize_published_date(page.get("date"), default_tz=_CST),
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=None,
                     content=content_out,

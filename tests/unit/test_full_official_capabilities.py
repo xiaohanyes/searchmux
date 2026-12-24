@@ -260,16 +260,23 @@ def test_keenable_deepseek_anysearch_yuanbao_context7_full_options(isolated_env:
     assert captured[-1]["body"]["custom_flag"] is True
     assert ds_resp.results[0].content == long_md
 
-    # AnySearch preserves full vertical content without 300-char truncation, forwards queries batch, preserves metadata
+    # AnySearch preserves full vertical content without 300-char truncation, preserves metadata, and rejects unsupported queries arrays
     as_resp = rt.router.search(
-        SearchRequest(query="q", use="anysearch", provider_opts={"queries": '["q1","q2"]'})
+        SearchRequest(query="q", use="anysearch", provider_opts={"tag": "code.qa"})
     )
     assert as_resp.ok is True
-    assert "query" not in captured[-1]["body"]
-    assert captured[-1]["body"]["queries"] == ["q1", "q2"]
+    assert captured[-1]["body"]["query"] == "q"
+    assert captured[-1]["body"]["tag"] == "code.qa"
     assert as_resp.results[0].content == long_md
     assert as_resp.results[1].snippet == long_md
     assert as_resp.meta == {"total_results": 2, "search_time_ms": 120}
+
+    as_bad = rt.router.search(
+        SearchRequest(query="q", use="anysearch", provider_opts={"queries": '["q1","q2"]'})
+    )
+    assert as_bad.ok is False
+    assert as_bad.exit_code == ExitCode.AUTH_OR_BALANCE
+    assert "does not support 'queries'" in (as_bad.error or "")
 
     # Yuanbao NeedContent=true separates passage snippet & full content, preserves Version in meta
     yb_resp = rt.router.search(SearchRequest(query="q", use="yuanbao", provider_opts={"NeedContent": "true"}))

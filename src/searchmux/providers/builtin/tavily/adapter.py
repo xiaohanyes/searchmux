@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from searchmux.core.http import HttpClientFactory
 from searchmux.core.models import (
@@ -19,6 +19,8 @@ from searchmux.core.models import (
 from searchmux.providers.base import (
     BaseAdapter,
     clean_raw_payload,
+    detect_antibot_challenge,
+    normalize_published_date,
     parse_json_response,
     parse_opt_value,
     result_container,
@@ -115,7 +117,7 @@ class TavilyAdapter(BaseAdapter):
                     title=str(row.get("title") or ""),
                     url=url,
                     snippet=str(row.get("content") or row.get("snippet") or ""),
-                    published=str(published) if published else None,
+                    published=normalize_published_date(published),
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=None,
                     content=content_out,
@@ -169,10 +171,19 @@ class TavilyAdapter(BaseAdapter):
                 kind=ErrorKind.UPSTREAM_ERROR,
                 provider=self.id,
             )
+        final_url = str(first.get("url") or req.url)
+        if not req.raw:
+            challenge = detect_antibot_challenge(title, text, final_url)
+            if challenge:
+                raise ProviderError(
+                    f"tavily fetch: {challenge}",
+                    kind=ErrorKind.POLICY_REJECTED,
+                    provider=self.id,
+                )
         return (
             FetchItem(
                 provider=self.id,
-                url=str(first.get("url") or req.url),
+                url=final_url,
                 title=title,
                 content=text,
             ),
@@ -221,12 +232,18 @@ class TavilyAdapter(BaseAdapter):
                     continue
                 r_url = str(row.get("url") or "").strip()
                 text = str(row.get("raw_content") or row.get("content") or "")
+                title = str(row.get("title") or "")
                 if not r_url or not text.strip():
                     continue
+                if not req_template.raw:
+                    challenge = detect_antibot_challenge(title, text, r_url)
+                    if challenge:
+                        chunk_fail[r_url] = challenge
+                        continue
                 chunk_ok[r_url] = FetchItem(
                     provider=self.id,
                     url=r_url,
-                    title=str(row.get("title") or ""),
+                    title=title,
                     content=text,
                 )
             for fail in (data.get("failed_results") or data.get("failed_urls") or []):
@@ -274,7 +291,7 @@ class TavilyAdapter(BaseAdapter):
                     kind=ErrorKind.BAD_REQUEST,
                     provider=self.id,
                 )
-            payload: dict[str, Any] = {"url": target_url}
+            payload: dict[str, Any] = {"url": target_url, "allow_external": False}
             for k, v in req.params.items():
                 if k == "url":
                     continue
@@ -289,7 +306,36 @@ class TavilyAdapter(BaseAdapter):
                 direct=req.direct,
                 json_body=payload,
             )
-            return parse_json_response(resp, provider=self.id), []
+            data = parse_json_response(resp, provider=self.id)
+            op_warnings: list[str] = []
+            if payload.get("allow_external") is False and isinstance(data, dict) and isinstance(data.get("results"), list):
+                base_host = (urlsplit(target_url).hostname or "").lower()
+                if base_host:
+                    def _same_domain(candidate_url: str) -> bool:
+                        h = (urlsplit(candidate_url).hostname or "").lower()
+                        return h == base_host or h.endswith(f".{base_host}")
+
+                    kept_results: list[Any] = []
+                    dropped = 0
+                    for entry in data["results"]:
+                        entry_url = (
+                            entry
+                            if isinstance(entry, str)
+                            else str(entry.get("url") or "")
+                            if isinstance(entry, dict)
+                            else ""
+                        )
+                        if entry_url and not _same_domain(entry_url):
+                            dropped += 1
+                            continue
+                        kept_results.append(entry)
+                    if dropped:
+                        data = dict(data)
+                        data["results"] = kept_results
+                        op_warnings.append(
+                            f"tavily.{req.op}: filtered {dropped} external-domain result(s) (pass -o allow_external=true to keep)"
+                        )
+            return data, op_warnings
 
         if req.op == "research":
             if mode != "keyed":

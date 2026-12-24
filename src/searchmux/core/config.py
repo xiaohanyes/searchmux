@@ -30,11 +30,11 @@ circuit_breaker_seconds = 300    # 熔断持续时长（秒）
 chain_deadline_seconds = 35.0    # 单次命令总墙钟超时预算（秒）
 
 # 可选：自定义服务商优先级（按从高到低排列，同时作用于 search 与 fetch；留空则按「带 Key 免费优先 → 无 Key 免费 → 付费低价兜底」）
-# 也可用 `searchmux config set-priority keenable,anysearch,tavily` 快捷设置
-# provider_priority = ["keenable", "anysearch", "tavily", "exa", "yuanbao", "deepseek"]
+# 也可用 `searchmux config set-priority keenable,exa,yuanbao,tavily,anysearch` 快捷设置
+# provider_priority = ["keenable", "exa", "yuanbao", "tavily", "anysearch", "deepseek"]
 # 可选：分别覆盖 search / fetch 回退链（优先级高于 provider_priority）
-# default_search_chain = ["keenable", "anysearch", "tavily", "exa", "yuanbao", "deepseek"]
-# default_fetch_chain = ["keenable", "anysearch", "tavily", "exa", "deepseek"]
+# default_search_chain = ["keenable", "exa", "yuanbao", "tavily", "anysearch", "deepseek"]
+# default_fetch_chain = ["keenable", "exa", "tavily", "anysearch", "deepseek"]
 # disabled_providers = []          # 也可用 `searchmux config disable/enable <provider>` 快捷开关
 
 [base_urls]

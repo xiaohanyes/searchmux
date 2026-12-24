@@ -6,7 +6,7 @@ ops = []
 region = "cn"
 base_url = "https://api.wsa.cloud.tencent.com"
 probe_path = "/SearchPro"
-priority = 35
+priority = 20
 
 [auth]
 modes = ["keyed"]

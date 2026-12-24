@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import re
 import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -30,8 +31,22 @@ from searchmux.core.models import (
 from searchmux.core.pricing import check_paid_allowed, convert_currency, estimate_cost, parse_quota
 from searchmux.core.security import check_fetch_url
 from searchmux.core.store import StateStore
-from searchmux.providers.base import BaseAdapter
+from searchmux.providers.base import BaseAdapter, detect_antibot_challenge
 from searchmux.providers.registry import ProviderRegistry
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_ASCII_ALPHA_RE = re.compile(r"[A-Za-z]")
+
+
+def _is_non_zh_query(query: str, lang: str | None, region: str | None) -> bool:
+    """Return True when the search query clearly targets non-Chinese content."""
+    if region and region.strip().lower() == "cn":
+        return False
+    if lang and lang.strip():
+        return not lang.strip().lower().startswith("zh")
+    if query:
+        return not _CJK_RE.search(query) and bool(_ASCII_ALPHA_RE.search(query))
+    return False
 
 
 def _fetch_cache_key(url: str, provider_opts: dict[str, str] | None) -> str:
@@ -338,9 +353,13 @@ class SearchRouter:
         results: int = 0,
         pages: int = 0,
         quality: str = "balanced",
+        query: str = "",
+        lang: str | None = None,
+        region: str | None = None,
     ) -> list[BaseAdapter]:
         """Order auto-mode candidates: keyed free first, then anonymous free, then paid cheapest-first."""
-        scored: list[tuple[tuple[int, float, int, int], BaseAdapter]] = []
+        demote_cn = operation == "search" and _is_non_zh_query(query, lang, region)
+        scored: list[tuple[tuple[int, int, float, int, int], BaseAdapter]] = []
         for idx, adapter in enumerate(adapters):
             mode, _skip, cost = self._resolve_mode_and_cost(
                 adapter,
@@ -354,15 +373,16 @@ class SearchRouter:
                 quality=quality,
             )
             if mode is None:
-                rank = (3, 1e9, adapter.manifest.priority, idx)
+                rank = (3, 0, 1e9, adapter.manifest.priority, idx)
             elif mode == "anonymous" and not _anonymous_quota_available(adapter, self.store):
-                rank = (2, 0.0, adapter.manifest.priority, idx)
+                rank = (2, 0, 0.0, adapter.manifest.priority, idx)
             elif cost.amount <= 0.0:
                 tier = 0 if mode == "keyed" else 1
-                rank = (tier, 0.0, adapter.manifest.priority, idx)
+                lang_penalty = 1 if (demote_cn and adapter.manifest.region == "cn") else 0
+                rank = (tier, lang_penalty, 0.0, adapter.manifest.priority, idx)
             else:
                 usd_cost = convert_currency(cost.amount, cost.currency, "USD", usd_to_cny=self.config.usd_to_cny)
-                rank = (2, round(usd_cost, 6), adapter.manifest.priority, idx)
+                rank = (2, 0, round(usd_cost, 6), adapter.manifest.priority, idx)
             scored.append((rank, adapter))
         scored.sort(key=lambda pair: pair[0])
         return [adapter for _, adapter in scored]
@@ -379,6 +399,9 @@ class SearchRouter:
         results: int = 0,
         pages: int = 0,
         quality: str = "balanced",
+        query: str = "",
+        lang: str | None = None,
+        region: str | None = None,
     ) -> list[BaseAdapter]:
         """Apply explicit config priority/chain first, sorting any unlisted tail via keyed-first free-first."""
         configured_chain = (
@@ -397,6 +420,9 @@ class SearchRouter:
                 results=results,
                 pages=pages,
                 quality=quality,
+                query=query,
+                lang=lang,
+                region=region,
             )
         explicit_set = set(explicit_order)
         head = [a for a in adapters if a.id in explicit_set]
@@ -411,6 +437,9 @@ class SearchRouter:
                 results=results,
                 pages=pages,
                 quality=quality,
+                query=query,
+                lang=lang,
+                region=region,
             )
         return head + tail
 
@@ -439,6 +468,9 @@ class SearchRouter:
                 allow_paid=allow_paid,
                 results=req.limit,
                 quality=req.quality,
+                query=req.query,
+                lang=req.lang,
+                region=req.region,
             )
         if req.fanout and not is_pin and len(adapters) > 1:
             return self._search_fanout(req, adapters, warnings, is_auto=is_auto, allow_paid=allow_paid)
@@ -1088,6 +1120,16 @@ class SearchRouter:
                             provider=pid,
                         ) from exc
 
+                # Reject short anti-bot/verification challenge pages so they never poison cache or report false ok
+                if not req.raw:
+                    challenge = detect_antibot_challenge(raw_item.title, raw_item.content, raw_item.url or url)
+                    if challenge:
+                        raise ProviderError(
+                            f"{pid} fetch: {challenge}",
+                            kind=ErrorKind.POLICY_REJECTED,
+                            provider=pid,
+                        )
+
                 self.store.record_call_outcome(provider=pid, channel=channel, ok=True)
                 self.store.record_usage(
                     provider=pid,
@@ -1416,6 +1458,36 @@ class SearchRouter:
                                         exit_code=ExitCode.ALL_FAILED,
                                     )
                                     continue
+                            if not template.raw:
+                                challenge = detect_antibot_challenge(
+                                    raw_item.title,
+                                    raw_item.content,
+                                    raw_item.url or u,
+                                )
+                                if challenge:
+                                    msg = f"{candidate.id} fetch: {challenge}"
+                                    if is_pin:
+                                        responses[u] = FetchResponse(
+                                            ok=False,
+                                            provider=candidate.id,
+                                            mode=mode,
+                                            latency_ms=call_ms,
+                                            cost=CostInfo(per_url_cost, batch_cost.currency, True),
+                                            attempts=[
+                                                AttemptRecord(
+                                                    provider=candidate.id,
+                                                    outcome=f"error:{ErrorKind.POLICY_REJECTED.value}",
+                                                    mode=mode,
+                                                    error=msg,
+                                                )
+                                            ],
+                                            error=msg,
+                                            exit_code=ExitCode.ALL_FAILED,
+                                        )
+                                    else:
+                                        warnings.append(f"{msg}; trying next provider for {u}")
+                                        remaining_after_batch.append(u)
+                                    continue
                             self.store.put_cached_fetch(
                                 url=u,
                                 provider=candidate.id,
@@ -1516,6 +1588,10 @@ class SearchRouter:
                 responses[u] = resp_item
 
         ordered = [responses[u] for u in cleaned_urls]
+        for r in ordered:
+            for w in r.warnings:
+                if w not in warnings:
+                    warnings.append(w)
         ok_count = sum(1 for r in ordered if r.ok)
         fail_count = len(ordered) - ok_count
         currencies = {r.cost.currency for r in ordered if r.cost.amount > 0}

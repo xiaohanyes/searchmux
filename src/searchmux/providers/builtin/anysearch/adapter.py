@@ -18,9 +18,11 @@ from searchmux.core.security import safe_error_body
 from searchmux.providers.base import (
     BaseAdapter,
     clean_raw_payload,
+    normalize_published_date,
     parse_json_response,
     parse_opt_value,
     result_container,
+    sanitize_search_url,
 )
 
 
@@ -102,10 +104,14 @@ class AnySearchAdapter(BaseAdapter):
         if req.lang:
             payload["language"] = req.lang
 
+        if "queries" in req.provider_opts:
+            raise ProviderError(
+                "anysearch search: upstream /v1/search requires a single 'query' string and does not support 'queries' arrays",
+                kind=ErrorKind.BAD_REQUEST,
+                provider=self.id,
+            )
         for k, v in req.provider_opts.items():
             payload[k] = parse_opt_value(v)
-        if isinstance(payload.get("queries"), list) and payload["queries"]:
-            payload.pop("query", None)
 
         resp = self.send(
             client_factory,
@@ -128,11 +134,17 @@ class AnySearchAdapter(BaseAdapter):
             self._last_meta = inner_data["metadata"]
 
         items: list[SearchItem] = []
-        for row in rows_raw[:limit]:
+        filtered_redirects = 0
+        for row in rows_raw:
             if not isinstance(row, dict):
                 continue
-            url = str(row.get("url") or "").strip()
+            raw_url = str(row.get("url") or "").strip()
+            if not raw_url:
+                continue
+            url, was_redirect = sanitize_search_url(raw_url)
             if not url:
+                if was_redirect:
+                    filtered_redirects += 1
                 continue
             snippet = str(row.get("snippet") or row.get("summary") or "")
             raw_content = str(row.get("content") or "").strip()
@@ -150,12 +162,16 @@ class AnySearchAdapter(BaseAdapter):
                     title=str(row.get("title") or ""),
                     url=url,
                     snippet=snippet,
-                    published=str(published_raw) if published_raw else None,
+                    published=normalize_published_date(published_raw),
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=str(via_raw) if via_raw else None,
                     content=content_out,
                 )
             )
+            if len(items) >= limit:
+                break
+        if filtered_redirects:
+            warnings.append(f"anysearch: filtered {filtered_redirects} unresolvable redirect URL(s)")
         return items, warnings
 
     def fetch(
@@ -199,14 +215,23 @@ class AnySearchAdapter(BaseAdapter):
                 kind=ErrorKind.UPSTREAM_ERROR,
                 provider=self.id,
             )
+        fetch_warnings: list[str] = []
+        meta: dict[str, Any] = {}
+        is_truncated = bool(inner.get("truncated")) or text.rstrip().endswith("(content truncated)")
+        if is_truncated:
+            meta["truncated"] = True
+            fetch_warnings.append(
+                f"anysearch fetch: content truncated at {len(text)} chars (see result.meta.truncated)"
+            )
         return (
             FetchItem(
                 provider=self.id,
                 url=str(inner.get("url") or req.url),
                 title=title,
                 content=text,
+                meta=meta or None,
             ),
-            [],
+            fetch_warnings,
         )
 
     def execute_op(

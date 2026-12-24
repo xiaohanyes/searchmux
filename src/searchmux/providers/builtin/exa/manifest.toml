@@ -6,7 +6,7 @@ ops = ["answer", "similar"]
 region = "global"
 base_url = "https://api.exa.ai"
 probe_path = "/search"
-priority = 30
+priority = 10
 
 [auth]
 modes = ["keyed"]

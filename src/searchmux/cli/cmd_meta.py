@@ -9,6 +9,7 @@ from searchmux.cli.context import RuntimeContext
 from searchmux.cli.output import emit_error, emit_json
 from searchmux.core.doctor import run_doctor
 from searchmux.core.models import ExitCode
+from searchmux.core.pricing import quota_unit_for_manifest
 
 GUIDE_TEXT = """\
 searchmux — 2-primitive search/fetch CLI (stdout=JSON, stderr=warnings)
@@ -17,10 +18,10 @@ Default: omit -p -> auto uses provider_priority if set, else keyed-free -> keyle
 
 Providers (free/cost | additional strengths):
   keenable  100k/mo w/ key   keyless /public too; fast batch fetch (up to 20 URLs), prompt/schema
-  anysearch 1000/day w/ key  20/day keyless; +20+ verticals (op:domains,sub-domains)
-  tavily    1000 cr/mo free  +JS batch fetch, map/crawl/research (op:map,crawl,research)
-  exa       $10/mo free      +semantic/category, similar/answer (op:answer,similar)
+  exa       $10/mo free      +best EN/tech/academic, semantic/category, similar/answer (op:answer,similar)
   yuanbao   2000/mo free     +fast REST, CN/WeChat, live cards Mode=1 (search only)
+  tavily    1000 cr/mo free  +JS batch fetch & PDFs, map/crawl/research (op:map,crawl,research)
+  anysearch 1000/day w/ key  20/day keyless; +20+ verticals (op:domains,sub-domains)
   deepseek  ¥0.005/call      +flat bulk (-n 50), rich LLM summary (needs allow_paid=true)
   context7  1000/mo free     official code docs ONLY (excluded from auto; pin -p context7)
 
@@ -83,6 +84,10 @@ def handle_providers(args: argparse.Namespace, ctx: RuntimeContext) -> None:
 
 def handle_usage(args: argparse.Namespace, ctx: RuntimeContext) -> None:
     rows = ctx.store.query_usage(provider=args.provider, days=args.days)
+    for row in rows:
+        pid = str(row.get("provider") or "")
+        adapter = ctx.registry.get(pid)
+        row["quota_unit"] = quota_unit_for_manifest(adapter.manifest) if adapter else "request"
     emit_json(
         {"ok": True, "days": args.days, "provider": args.provider, "usage": rows},
         exit_code=ExitCode.OK,

@@ -17,6 +17,7 @@ from searchmux.core.models import (
 from searchmux.providers.base import (
     BaseAdapter,
     clean_raw_payload,
+    normalize_published_date,
     parse_json_response,
     parse_opt_value,
     result_container,
@@ -144,7 +145,7 @@ class DeepSeekAdapter(BaseAdapter):
                     title=str(row.get("title") or ""),
                     url=url,
                     snippet=best_snippet,
-                    published=str(row["date"]) if row.get("date") else None,
+                    published=normalize_published_date(row.get("date")),
                     score=float(score_val) if isinstance(score_val, (int, float)) else None,
                     via=None,
                     content=content_out,

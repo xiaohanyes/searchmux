@@ -18,6 +18,7 @@ from searchmux.core.security import safe_error_body
 from searchmux.providers.base import (
     BaseAdapter,
     clean_raw_payload,
+    normalize_published_date,
     parse_json_response,
     parse_opt_value,
     result_container,
@@ -119,6 +120,8 @@ class KeenableAdapter(BaseAdapter):
         search_mode = req.provider_opts.get("mode") or (
             "realtime" if req.quality.lower() == "fast" else "pro"
         )
+        if req.quality.lower() == "deep" and "mode" not in req.provider_opts:
+            warnings.append("keenable: --quality=deep uses 'pro' mode (same tier as balanced)")
         payload: dict[str, Any] = {
             "query": req.query.strip(),
             "max_results": limit,
@@ -183,7 +186,7 @@ class KeenableAdapter(BaseAdapter):
                     title=str(row.get("title") or ""),
                     url=url,
                     snippet=str(row.get("snippet") or ""),
-                    published=str(published) if published else None,
+                    published=normalize_published_date(published),
                     score=None,
                     via=None,
                 )
@@ -320,7 +323,15 @@ class KeenableAdapter(BaseAdapter):
             )
         if req.raw:
             self._last_raw = clean_raw_payload(first)
-        return self._row_to_fetch_item(first, req.url), []
+        item = self._row_to_fetch_item(first, req.url)
+        fetch_warnings: list[str] = []
+        if item.meta and item.meta.get("truncated"):
+            total = item.meta.get("total_chars")
+            detail = f"{len(item.content)}/{total}" if total is not None else f"{len(item.content)}"
+            fetch_warnings.append(
+                f"keenable fetch: content truncated at {detail} chars (see result.meta.truncated)"
+            )
+        return item, fetch_warnings
 
     def supports_batch_fetch(self) -> bool:
         return True
@@ -389,5 +400,13 @@ class KeenableAdapter(BaseAdapter):
             c_ok, c_fail = _fetch_chunk(chunks[0])
             succeeded.update(c_ok)
             failed.update(c_fail)
+
+        for req_url, item in succeeded.items():
+            if item.meta and item.meta.get("truncated"):
+                total = item.meta.get("total_chars")
+                detail = f"{len(item.content)}/{total}" if total is not None else f"{len(item.content)}"
+                warnings.append(
+                    f"keenable fetch ({req_url}): content truncated at {detail} chars (see result.meta.truncated)"
+                )
 
         return succeeded, failed, warnings

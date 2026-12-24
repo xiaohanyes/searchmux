@@ -6,7 +6,7 @@ ops = ["map", "crawl", "research", "research-status"]
 region = "global"
 base_url = "https://api.tavily.com"
 probe_path = "/search"
-priority = 20
+priority = 25
 
 [auth]
 modes = ["anonymous", "keyed"]

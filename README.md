@@ -29,7 +29,7 @@ Connecting an AI agent to 5–6 web search and extraction APIs via separate MCP 
 ### Highlights
 
 - **Zero-install standalone Skill bundle**: Download a single release archive for Windows, macOS, or Linux — no Python, no `uv`, no `pip`, no `config init`. Unzip, optionally paste your API keys, and run.
-- **Keyed-first, free-first automatic routing**: Omit `-p` and `searchmux` honors custom `provider_priority` if configured, otherwise prioritizes configured keyed free quotas first (`keenable` → `anysearch` → `tavily` → `exa` → `yuanbao`), then keyless free quotas (`keenable` → `anysearch` → `tavily`), with automatic failover on rate limits, timeouts, or upstream errors.
+- **Keyed-first, free-first automatic routing**: Omit `-p` and `searchmux` honors custom `provider_priority` if configured, otherwise prioritizes configured keyed free quotas first (`keenable` → `exa` → `yuanbao` → `tavily` → `anysearch`, with non-Chinese queries automatically preferring global providers before `yuanbao`), then keyless free quotas (`keenable` → `tavily` → `anysearch`), with automatic failover on rate limits, timeouts, or upstream errors.
 - **Human-controlled paid gate**: Paid calls are blocked by default (`allow_paid = false` in `config.toml`, exit code `5`). Agents cannot override billing via CLI flags.
 - **Self-bound & secure**: The executable automatically binds `config.toml`, isolated `credentials.toml` (zero env vars), and `state.db` in its own folder, scrubs secrets from all output, and blocks private/loopback SSRF on `fetch`.
 
@@ -158,7 +158,7 @@ searchmux/
 
 ## Auto Routing & Paid Gate
 
-1. **Custom priority or keyed-first free tier**: When `-p` is omitted, `auto` filters out disabled providers and `context7` (`corpus="docs"`). If `provider_priority` (or capability-specific `default_search_chain` / `default_fetch_chain`) is set in `config.toml`, listed providers run first in that exact order. Otherwise, providers with a configured API key in `credentials.toml` and remaining free quota run first (`keenable` → `anysearch` → `tavily` → `exa` → `yuanbao`), followed by keyless free providers (`keenable` → `anysearch` → `tavily`).
+1. **Custom priority or keyed-first free tier**: When `-p` is omitted, `auto` filters out disabled providers and `context7` (`corpus="docs"`). If `provider_priority` (or capability-specific `default_search_chain` / `default_fetch_chain`) is set in `config.toml`, listed providers run first in that exact order. Otherwise, providers with a configured API key in `credentials.toml` and remaining free quota run first (`keenable` → `exa` → `yuanbao` → `tavily` → `anysearch`; non-Chinese queries automatically prefer global providers before `yuanbao`), followed by keyless free providers (`keenable` → `tavily` → `anysearch`).
 2. **Paid fallback (opt-in only)**: Paid providers (e.g. `deepseek`, or overage beyond free quotas) are only considered when `allow_paid = true` is set by the human in `config.toml` (ordered cheapest first). Passing `--free` forces free-only even when `allow_paid = true`.
 3. **Failover**: Retryable failures (429, 5xx, timeout, network error, 0 results) — and single-provider 401/402 in `auto` mode — transparently fall back to the next provider. Pinning a single provider (`-p X`) never falls back.
 
