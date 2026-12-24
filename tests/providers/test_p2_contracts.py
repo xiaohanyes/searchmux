@@ -202,10 +202,10 @@ def test_context7_docs_corpus_exclusion_and_v3_search_fetch(isolated_env: Path) 
                     ],
                 },
             )
-        if request.url.host == "api.anysearch.com":
+        if request.url.host == "api.keenable.ai":
             return HttpResponse(
                 200,
-                json={"code": 0, "data": {"results": [{"title": "Web Hit", "url": "https://example.com", "snippet": "web"}]}},
+                json={"results": [{"title": "Web Hit", "url": "https://example.com", "snippet": "web"}]},
             )
         return HttpResponse(404)
 
@@ -213,7 +213,7 @@ def test_context7_docs_corpus_exclusion_and_v3_search_fetch(isolated_env: Path) 
 
     auto_resp = rt.router.search(SearchRequest(query="today weather", no_key=True))
     assert auto_resp.ok is True
-    assert auto_resp.provider == "anysearch"
+    assert auto_resp.provider == "keenable"
     assert all("context7.com" not in u for u in seen_urls)
 
     c7_search = rt.router.search(

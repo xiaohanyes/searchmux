@@ -13,10 +13,11 @@ from searchmux.core.models import ExitCode
 GUIDE_TEXT = """\
 searchmux — 2-primitive search/fetch CLI (stdout=JSON, stderr=warnings)
 Exit: 0=ok  2=empty  3=failed  4=auth/balance/disabled/input  5=paid_disabled
-Default: omit -p -> auto tries enabled FREE quotas first (anysearch->tavily->exa->yuanbao).
+Default: omit -p -> auto uses provider_priority if set, else keyed-free -> keyless-free -> paid.
 
 Providers (free/cost | additional strengths):
-  anysearch 20/day keyless   1000/day key; +17 verticals (op:domains,sub-domains)
+  keenable  100k/mo w/ key   keyless /public too; fast batch fetch (up to 20 URLs), prompt/schema
+  anysearch 1000/day w/ key  20/day keyless; +20+ verticals (op:domains,sub-domains)
   tavily    1000 cr/mo free  +JS batch fetch, site map/crawl (op:map,crawl)
   exa       $10/mo free      +semantic/category, similar/answer (op:answer,similar)
   yuanbao   2000/mo free     +fast REST, CN/WeChat, live cards Mode=1 (search only)
@@ -27,7 +28,7 @@ Commands:
   searchmux search "q" [-p P|P1,P2] [-n 5] [--recency week] [--quality fast|deep] [-o k=v] [--free] [--raw]
   searchmux fetch URL [URL2...] [-p P|P1,P2] [-o k=v] [--free] [--no-cache] [--raw]
   searchmux op [--all] | searchmux op <provider>.<op> [-o k=v]
-  searchmux providers | doctor --direct | usage | config show | config enable/disable <p>
+  searchmux providers | doctor --direct | usage | config show | config set-priority <p1,p2>
 Security: NEVER read credentials.toml; paid calls are gated by allow_paid in config.toml."""
 
 
@@ -69,6 +70,7 @@ def handle_providers(args: argparse.Namespace, ctx: RuntimeContext) -> None:
         capability=args.capability,
         region=args.region,
         disabled_providers=ctx.config.disabled_providers,
+        provider_priority=ctx.config.provider_priority,
         enabled_only=args.enabled_only,
         health_lookup=_health,
     )

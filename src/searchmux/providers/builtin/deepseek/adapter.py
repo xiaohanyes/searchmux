@@ -18,6 +18,7 @@ from searchmux.providers.base import (
     BaseAdapter,
     clean_raw_payload,
     parse_json_response,
+    parse_opt_value,
     result_container,
 )
 
@@ -94,10 +95,15 @@ class DeepSeekAdapter(BaseAdapter):
             warnings.append(f"deepseek: --quality={req.quality} has no distinct tier; using standard search")
 
         count = max(1, min(req.limit, self.manifest.limits.max_results))
+        need_content = (
+            bool(parse_opt_value(req.provider_opts["need_content"]))
+            if "need_content" in req.provider_opts
+            else False
+        )
         payload: dict[str, Any] = {
             "query": query,
             "count": count,
-            "need_content": False,
+            "need_content": need_content,
         }
         if ori := req.provider_opts.get("ori_question"):
             payload["ori_question"] = ori

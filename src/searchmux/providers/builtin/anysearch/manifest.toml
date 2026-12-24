@@ -11,14 +11,15 @@ priority = 10
 [auth]
 modes = ["anonymous", "keyed"]
 default = "keyed"
-prefer_free = true
+prefer_free = false
 type = "bearer"
 
 [quota]
 anonymous = "20/day"
 account = "1000/day"
-# Official billing rule: Pro credit packs are deducted before the account's 1,000/day free quota.
-consume_order = "paid_first"
+# Free Plan provides 1,000 calls/day free (2,000/day with GitHub/.edu verification; resets 00:00 UTC).
+# Note: If your account also holds a prepaid Pro credit pack, AnySearch deducts Pro credits before daily free quota.
+consume_order = "free_first"
 overage = "paid_pack"
 
 [timeouts]

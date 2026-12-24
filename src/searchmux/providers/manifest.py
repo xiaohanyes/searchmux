@@ -140,6 +140,7 @@ class ProviderManifest:
             "id": self.id,
             "display_name": self.display_name,
             "enabled": enabled,
+            "priority": self.priority,
             "capabilities": list(self.capabilities),
             "corpus": self.corpus,
             "ops": list(self.ops),

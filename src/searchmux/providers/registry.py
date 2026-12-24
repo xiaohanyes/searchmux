@@ -93,12 +93,20 @@ class ProviderRegistry:
         capability: str | None = None,
         region: str | None = None,
         disabled_providers: set[str] | None = None,
+        provider_priority: list[str] | None = None,
         enabled_only: bool = False,
         health_lookup: Any = None,
     ) -> list[dict[str, Any]]:
         disabled = disabled_providers or set()
+        adapters = self.all_adapters()
+        if provider_priority:
+            rank_map = {pid.strip().lower(): i for i, pid in enumerate(provider_priority) if pid.strip()}
+            adapters = sorted(
+                adapters,
+                key=lambda a: (0, rank_map[a.id]) if a.id in rank_map else (1, a.manifest.priority, a.id),
+            )
         out: list[dict[str, Any]] = []
-        for adapter in self.all_adapters():
+        for adapter in adapters:
             m = adapter.manifest
             is_enabled = m.id not in disabled
             if enabled_only and not is_enabled:

@@ -1,0 +1,62 @@
+id = "keenable"
+display_name = "Keenable"
+capabilities = ["search", "fetch"]
+corpus = "general"
+ops = []
+region = "global"
+base_url = "https://api.keenable.ai"
+probe_path = "/v1/search/public"
+priority = 5
+
+[auth]
+modes = ["anonymous", "keyed"]
+default = "keyed"
+prefer_free = false
+type = "header"
+header_name = "X-API-Key"
+header_prefix = ""
+keyless_headers = { "X-Keenable-Title" = "searchmux" }
+
+[quota]
+# Keyless uses dynamic per-IP hourly/per-second limits (429 triggers automatic fallback).
+# Keyed accounts receive 100,000 free requests/month ($400 value at $4/1,000).
+anonymous = ""
+account = "100000/month"
+consume_order = "free_first"
+
+[timeouts]
+search = 20.0
+fetch = 30.0
+op = 20.0
+
+[limits]
+max_results = 50
+max_query_chars = 0
+max_url_chars = 8192
+
+[safety]
+sensitive_error_statuses = []
+
+[pricing]
+currency = "USD"
+unit = "request"
+anonymous_free = true
+
+[pricing.search]
+# $4 / 1,000 requests ($0.004/search) after 100,000/month free allowance
+base = 0.004
+included = 50
+per_result = 0.0
+per_page = 0.0
+per_token = 0.0
+quota_units_base = 1.0
+quality_multipliers = { fast = 1.0, balanced = 1.0, deep = 1.0 }
+
+[pricing.fetch]
+# $4 / 1,000 pages ($0.004/page) after 100,000/month free allowance
+base = 0.0
+included = 0
+per_result = 0.0
+per_page = 0.004
+per_token = 0.0
+quota_units_per_page = 1.0

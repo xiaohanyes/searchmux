@@ -1,6 +1,6 @@
 ---
 name: searchmux
-description: Unified web search (`search`), webpage Markdown extraction (`fetch`, single or batch), official library/framework docs search (`context7`), structured vertical search (`anysearch`), site mapping/crawling (`tavily`), and similar-page or cited Q&A (`exa`) via the `searchmux` CLI in this skill directory.
+description: Fast, free-first web search (`search`), webpage Markdown extraction (`fetch`, single or batch), and official library/framework docs lookup (`context7`) via the `searchmux` CLI. Use proactively—searching is often the fastest way to the right answer, beating guesswork from memory, trial-and-error, or dissecting unfamiliar source files line by line. Reach for it whenever verifying APIs, configs, or versions, troubleshooting errors, checking current facts or best practices, reading URLs, or running vertical (`anysearch`), site map/crawl (`tavily`), and semantic/similar/cited Q&A (`exa`) queries.
 ---
 
 # `searchmux` Search & Fetch Skill
@@ -17,19 +17,20 @@ Run the standalone CLI binary in this skill directory directly (it automatically
 - **`fetch <url1> [url2 ...]`**: Fetches one or more URLs as clean Markdown (multiple URLs batch automatically and reuse local cache).
 - **`op [<provider>.<op>]`**: Lists or invokes provider-specific endpoints beyond search/fetch.
 
-**Omit `-p` by default.** Without `-p`, `auto` skips disabled providers, prioritizes free quotas (`anysearch` → `tavily` → `exa` → `yuanbao`), and automatically fails over on errors or single-provider 401/402. Paid calls are controlled solely by `allow_paid` in `config.toml`. Pin `-p` only when you want a specific provider's extra strength (or `context7`, which is excluded from `auto`).
+**Omit `-p` by default.** Without `-p`, `auto` skips disabled providers; if `provider_priority` (or `default_search_chain` / `default_fetch_chain`) is set in `config.toml`, it follows that order first, otherwise it prioritizes **keyed free quotas first** (`keenable` → `anysearch` → `tavily` → `exa` → `yuanbao`), then **keyless free quotas** (`keenable` → `anysearch` → `tavily`), and automatically fails over on errors or single-provider 401/402. Paid calls are controlled solely by `allow_paid` in `config.toml`. Pin `-p` only when you want a specific provider's extra strength (or `context7`, which is excluded from `auto`).
 
 ## 2. Providers
 
-All 5 general providers can search any web topic and support `fetch` (except `yuanbao`, which is search-only); the right column highlights **additional strengths & extra endpoints**, not restrictions. Only `context7` is docs-only.
+All 6 general providers can search any web topic and support `fetch` (except `yuanbao`, which is search-only); the right column highlights **additional strengths & extra endpoints**, not restrictions. Only `context7` is docs-only.
 
 | Provider | Free / Cost | Additional Strengths & Notes |
 |---|---|---|
-| `anysearch` | **20/day keyless**; **1,000/day w/ free key** *(Pro pack uses paid first -> needs `allow_paid = true` for keyed)* | 17 structured vertical domains (stocks, CVEs, DOIs, patents, flights, code `doc`/`qa`/`snippet`): run free `op anysearch.domains` then `op anysearch.sub-domains -o domain=code,finance` to get `tag` & `params`. *No `--recency`.* |
+| `keenable` | **100,000 req/mo free w/ key** (then \$0.004); **keyless `/public` free** (per-IP limit) | Default #1 priority. Semantic search up to `-n 50`, `--quality fast` (`realtime`) / `balanced` (`pro`), `--recency`, `-o exclude_domains='[...]'`, `-o snippet_max_length=500`. Native batch `fetch` (up to 20 URLs keyed / 10 keyless) with `-o prompt="..."`, `-o max_age_hours=0` (live), `-o schema='{...}'`. |
+| `anysearch` | **1,000/day free w/ key** *(2,000/day w/ GitHub/`.edu`; Pro pack deducts first if purchased)*; **20/day keyless** | 20+ structured vertical domains (stocks, CVEs, DOIs, patents, flights, code `doc`/`qa`/`snippet`): run free `op anysearch.domains` then `op anysearch.sub-domains -o domain=code,finance` to get `tag` & `params`. *No `--recency`.* |
 | `tavily` | **1,000 cr/mo free** (then \$0.008/cr) | Strong JS-heavy page fetch (retry `-o extract_depth=advanced` if needed; add `-o query="..."` only for targeted chunks on long pages) and **Map → Crawl** (`op tavily.map` before `op tavily.crawl`, key required). Also supports `-o topic=news`, `-o include_answer=true` (`meta.answer`). |
 | `exa` | **\$10/mo free** (then \$0.004–\$0.012; fetch \$0.001) | Semantic/neural ranking, `-o category="research paper"\|"company"\|"github"\|"news"`, `op exa.similar` (pages similar to a URL), and `op exa.answer` (\$0.005, cited Q&A). |
 | `yuanbao` | **2,000/mo free** (then ¥0.02) | Fast direct REST search; Chinese & WeChat/Tencent coverage; live vertical cards (weather/stocks/FX/gold) via `-o Mode=1` (`0` web, `2` mixed); industry filter `-o Industry=gov\|news\|acad\|finance`. **Search only (no `fetch`) — omit `-p` to fetch its URLs.** |
-| `deepseek` | **Paid ¥0.005/call** (needs `allow_paid = true`) | Flat rate even at `-n 50`; fast search with rich LLM `summary` in `snippet` and reliable publish dates. Supports search operators (`-site:`, `"exact"`, `before:`), `--recency` (auto `after:`), and `-o ori_question="..."` (keep `query` ≤ 128 chars). |
+| `deepseek` | **Paid ¥0.005/call** (needs `allow_paid = true`) | Flat rate even at `-n 50`; fast search with rich LLM `summary` in `snippet` and reliable publish dates. Supports search operators (`-site:`, `"exact"`, `before:`), `--recency` (auto `after:`), and `-o ori_question="..."` (`query` up to 10,000 chars). |
 | `context7` | **1,000/mo free** (then \$0.005) | **Official library/framework/API docs only** (excluded from `auto` — must `-p context7`). `search`: pass `-o library=a,b` (≤4), optional `-o version=...` and `-n` (up to 20). `fetch`: pass `-o query="..."` for targeted sections (or omit `query` and page via `-o offset=<result.meta.next_offset>`). |
 
 ## 3. Commands
@@ -52,8 +53,8 @@ All 5 general providers can search any web topic and support `fetch` (except `yu
 <skill_cli> op exa.answer -o query="How does RRF ranking work?"
 <skill_cli> search "query" -p deepseek -o ori_question="full original question"
 
-# Status, provider toggles, diagnostics (zero cost)
-<skill_cli> providers [--enabled-only] | op [--all] | config show | config enable/disable <p> | doctor --direct | usage
+# Status, provider toggles, priority, diagnostics (zero cost)
+<skill_cli> providers [--enabled-only] | op [--all] | config show | config set-priority <p1,p2> | config enable/disable <p> | doctor --direct | usage
 ```
 
 - **Common `-o` filters**: `-o site=docs.python.org`, `-o lang=zh`, `-o region=cn|global`.

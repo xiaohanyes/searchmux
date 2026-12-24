@@ -61,7 +61,7 @@ def test_cli_guide_providers_ops_search_fetch_and_usage(isolated_env: Path) -> N
     p_res = runner.invoke(cli, ["providers"], obj=rt)
     assert p_res.exit_code == 0
     p_data = json.loads(p_res.output)
-    assert p_data["ok"] is True and p_data["count"] == 6
+    assert p_data["ok"] is True and p_data["count"] == 7
 
     # 3. searchmux op (no args) lists all 6 vendor ops
     ops_res = runner.invoke(cli, ["op"], obj=rt)

@@ -51,6 +51,14 @@ def test_deepseek_search_content_and_fetch_403_policy_semantics(isolated_env: Pa
     assert captured[0]["auth"] == "Bearer sk-ds-test-999"
     assert captured[0]["body"]["need_content"] is False
     assert captured[0]["body"]["query"].startswith("site:api-docs.deepseek.com ")
+    assert rt.registry.get("deepseek").manifest.limits.max_query_chars == 10000
+
+    # Explicit -o need_content=true passes through for raw callers
+    s_raw = rt.router.search(
+        SearchRequest(query="search api", use="deepseek", provider_opts={"need_content": "true"}, raw=True)
+    )
+    assert s_raw.ok is True
+    assert captured[1]["body"]["need_content"] is True
 
     # Fetch 403 on DeepSeek must be POLICY_REJECTED (fallback-eligible -> ExitCode.ALL_FAILED in pin, NOT AUTH_OR_BALANCE)
     f_resp = rt.router.fetch(FetchRequest(url="https://1.1.1.1/blocked", use="deepseek"))

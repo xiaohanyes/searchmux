@@ -6,7 +6,7 @@
 
 [![零第三方依赖](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E4%BE%9D%E8%B5%96-0%20(%E7%BA%AF%E6%A0%87%E5%87%86%E5%BA%93)-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](LICENSE)
-[![内置服务商: 6 家](https://img.shields.io/badge/%E5%86%85%E7%BD%AE%E6%9C%8D%E5%8A%A1%E5%95%86-6%20%E5%AE%B6-6366f1?style=flat-square)](#内置服务商)
+[![内置服务商: 7 家](https://img.shields.io/badge/%E5%86%85%E7%BD%AE%E6%9C%8D%E5%8A%A1%E5%95%86-7%20%E5%AE%B6-6366f1?style=flat-square)](#内置服务商)
 [![路由策略: 免费优先](https://img.shields.io/badge/%E8%B7%AF%E7%94%B1%E7%AD%96%E7%95%A5-%E5%85%8D%E8%B4%B9%E4%BC%98%E5%85%88-f59e0b?style=flat-square)](#自动路由与付费控制)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-%E7%8B%AC%E7%AB%8B%E5%8D%95%E6%96%87%E4%BB%B6%E7%A8%8B%E5%BA%8F-0ea5e9?style=flat-square)](#自包含-skill-目录)
 
@@ -29,7 +29,7 @@
 ### 核心特性
 
 - **零安装开箱即用**：直接从 GitHub Releases 下载对应系统的压缩包——**无需装 Python、无需 `uv`/`pip`、无需 `config init`**，解压后填上 Key（甚至不填也能先跑免费档）直接运行。
-- **免费优先自动路由**：默认省略 `-p` 时，按免费额度梯队（`anysearch` → `tavily` → `exa` → `yuanbao`）自动选源，遇到限流、超时或单家异常自动无感切换。
+- **带 Key 免费优先与可配优先级**：默认省略 `-p` 时，若 `config.toml` 配置了 `provider_priority` 则按配置顺序优先尝试；留空则自动优先使用已配置 Key 的免费额度（`keenable` → `anysearch` → `tavily` → `exa` → `yuanbao`），再回退到无 Key 免费源（`keenable` → `anysearch` → `tavily`），遇限流/超时/异常自动无感切换。
 - **人类掌控的付费开关**：默认 `allow_paid = false`（在 `config.toml` 中控制），所有付费调用发请求前直接拦截（退出码 `5`），Agent 无法通过命令行参数绕过。
 - **自绑定与安全边界**：可执行程序自动绑定同目录下的 `config.toml`、隔离密钥文件 `credentials.toml`（零环境变量）与 `state.db`，自动对所有输出脱敏，且 `fetch` 默认拦截私网/回环防 SSRF。
 
@@ -37,11 +37,12 @@
 
 ## 内置服务商
 
-前 5 家均为通用服务商，都能搜索任意全网主题且支持 `fetch`（仅 `yuanbao` 无抓取接口）；仅 `context7` 专注官方代码/框架文档。
+前 6 家均为通用服务商，都能搜索任意全网主题且支持 `fetch`（仅 `yuanbao` 无抓取接口）；仅 `context7` 专注官方代码/框架文档。
 
 | 服务商 | 免费额度 / 价格 | 网页抓取 | 专属能力 (`searchmux op`) | 额外擅长方向 |
 |---|---|:---:|---|---|
-| **`anysearch`** | **无 Key 20 次/天** *（免费 Key 1,000 次/天；Pro 余额优先扣费，带 Key 调用需 `allow_paid = true`）* | 支持 | `anysearch.domains`、`anysearch.sub-domains` *（免费）* | 17 个结构化垂类数据源（学术、金融、CVE、代码、航班等） |
+| **`keenable`** | **带 Key 100,000 次/月免费** *（超出 `$0.004`/次）*；**无 Key `/public` 免费** *（按 IP 限流）* | 支持 *（批量：带 Key 20 / 无 Key 10）* | — | 默认最高优先级；语义搜索最高 `-n 50`、`realtime`/`pro` 模式、日期/站点过滤、支持 `prompt`/`schema` 抓取提炼 |
+| **`anysearch`** | **带 Key 1,000 次/天免费** *（GitHub/`.edu` 认证 2,000 次/天；若购有 Pro 包则优先扣 Pro）*；**无 Key 20 次/天** | 支持 | `anysearch.domains`、`anysearch.sub-domains` *（免费）* | 20+ 个结构化垂类数据源（学术、金融、CVE、代码、航班等） |
 | **`tavily`** | **1,000 credits/月免费** *（超出 `$0.008`/cr）* | 支持 *（批量）* | `tavily.map`、`tavily.crawl` | 重 JS 页面提取、整站 Map → Crawl、`topic=news`、`include_answer` |
 | **`exa`** | **`$10`/月免费池** *（超出 `$0.004–$0.012`）* | 支持 *（批量）* | `exa.answer`、`exa.similar` | 语义/神经排序、类别过滤、按 URL 找相似页、带引用问答 |
 | **`yuanbao`** | **2,000 次/月免费** *（超出 `¥0.02`）* | — | — | 直连 REST 极速响应（`~350ms`）、中文/微信生态、实时垂直卡片（`Mode=1`）、自动 UTM 去重 |
@@ -67,7 +68,7 @@
 ### 方式二：手动下载预编译 Skill 包（无需安装 Python）
 
 1. 前往 **[GitHub Releases](https://github.com/xiaohanyes/searchmux/releases/latest)** 下载对应系统的压缩包（`searchmux-windows-x64.zip`、`searchmux-macos-arm64.tar.gz` 或 `searchmux-linux-x64.tar.gz`）并解压。
-2. **解压即用**（默认自带 `config.toml`，无需 `config init`；不填 Key 也可直接跑免费的 `anysearch`）：
+2. **解压即用**（默认自带 `config.toml`，无需 `config init`；不填 Key 也可直接跑免费的 `keenable` / `anysearch`）：
    ```bash
    # Windows（在解压后的 searchmux/ 目录内直接运行）
    .\searchmux.exe search "Python uv workspace lockfile"
@@ -126,7 +127,8 @@ uv tool install .    # 或：pip install .
 .\searchmux.exe op exa.answer -o query="How does RRF ranking work?"
 .\searchmux.exe op exa.similar -o url=https://arxiv.org/abs/2601.00001 -o numResults=5
 
-# 开关服务商、网络诊断与本地用量账本（零费用）
+# 开关服务商、设置优先级、网络诊断与本地用量账本（零费用）
+.\searchmux.exe config set-priority keenable,tavily,exa
 .\searchmux.exe config disable exa
 .\searchmux.exe config enable exa
 .\searchmux.exe providers
@@ -156,7 +158,7 @@ searchmux/
 
 ## 自动路由与付费控制
 
-1. **免费额度优先**：省略 `-p` 时，自动跳过已禁用服务商与文档专用的 `context7`，优先按免费额度梯队依次尝试（`anysearch` → `tavily` → `exa` → `yuanbao`）。
+1. **自定义优先级与带 Key 免费优先**：省略 `-p` 时，自动跳过已禁用服务商与文档专用的 `context7`。若 `config.toml` 配置了 `provider_priority`（或更细粒度的 `default_search_chain` / `default_fetch_chain`），优先按所列顺序尝试；否则优先使用已在 `credentials.toml` 配置 Key 且有免费额度的服务商（`keenable` → `anysearch` → `tavily` → `exa` → `yuanbao`），其次使用无 Key 免费源（`keenable` → `anysearch` → `tavily`）。
 2. **付费开关隔离**：仅当用户在 `config.toml` 手动开启 `allow_paid = true` 时，才允许付费源（如 `deepseek` 或超出免费额度后按低价兜底）；传 `--free` 可在单次调用中强制仅走免费。
 3. **容错回退**：遇 429、5xx、超时、网络错误、0 结果或 `auto` 模式下单家 401/402 自动切换下一家；单家硬 pin（`-p X`）绝不静默切换。
 

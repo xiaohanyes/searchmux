@@ -6,7 +6,7 @@
 
 [![Zero Runtime Deps](https://img.shields.io/badge/Runtime%20Deps-0%20(Stdlib%20Only)-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](LICENSE)
-[![Providers: 6 Built-in](https://img.shields.io/badge/Providers-6%20Built--in-6366f1?style=flat-square)](#built-in-providers)
+[![Providers: 7 Built-in](https://img.shields.io/badge/Providers-7%20Built--in-6366f1?style=flat-square)](#built-in-providers)
 [![Routing: Free-First](https://img.shields.io/badge/Routing-Free--First-f59e0b?style=flat-square)](#auto-routing--paid-gate)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-Standalone%20Binary-0ea5e9?style=flat-square)](#self-contained-skill-folder)
 
@@ -29,7 +29,7 @@ Connecting an AI agent to 5–6 web search and extraction APIs via separate MCP 
 ### Highlights
 
 - **Zero-install standalone Skill bundle**: Download a single release archive for Windows, macOS, or Linux — no Python, no `uv`, no `pip`, no `config init`. Unzip, optionally paste your API keys, and run.
-- **Free-first automatic routing**: Omit `-p` and `searchmux` tries enabled free-quota providers first (`anysearch` → `tavily` → `exa` → `yuanbao`) with automatic failover on rate limits, timeouts, or upstream errors.
+- **Keyed-first, free-first automatic routing**: Omit `-p` and `searchmux` honors custom `provider_priority` if configured, otherwise prioritizes configured keyed free quotas first (`keenable` → `anysearch` → `tavily` → `exa` → `yuanbao`), then keyless free quotas (`keenable` → `anysearch` → `tavily`), with automatic failover on rate limits, timeouts, or upstream errors.
 - **Human-controlled paid gate**: Paid calls are blocked by default (`allow_paid = false` in `config.toml`, exit code `5`). Agents cannot override billing via CLI flags.
 - **Self-bound & secure**: The executable automatically binds `config.toml`, isolated `credentials.toml` (zero env vars), and `state.db` in its own folder, scrubs secrets from all output, and blocks private/loopback SSRF on `fetch`.
 
@@ -37,11 +37,12 @@ Connecting an AI agent to 5–6 web search and extraction APIs via separate MCP 
 
 ## Built-in Providers
 
-All 5 general providers can search any web topic and support `fetch` (except `yuanbao`, which is search-only). Only `context7` is scoped to official code/framework documentation.
+All 6 general providers can search any web topic and support `fetch` (except `yuanbao`, which is search-only). Only `context7` is scoped to official code/framework documentation.
 
 | Provider | Quota / Pricing | Fetch | Extra Ops (`searchmux op`) | Additional Strengths |
 |---|---|:---:|---|---|
-| **`anysearch`** | **20/day keyless** *(1,000/day w/ free key; Pro pack deducts paid first → keyed needs `allow_paid = true`)* | Yes | `anysearch.domains`, `anysearch.sub-domains` *(free)* | 17 structured vertical domains (academic, finance, CVEs, code, flights) |
+| **`keenable`** | **100,000 req/mo free w/ key** *(then `$0.004`/req)*; **keyless `/public` free** *(per-IP pool)* | Yes *(batch: 20 keyed / 10 keyless)* | — | Default top priority; semantic search up to `-n 50`, `realtime`/`pro` modes, date/site filters, LLM prompt/schema fetch extraction |
+| **`anysearch`** | **1,000/day free w/ key** *(2,000/day w/ GitHub/`.edu`; Pro pack deducts first if purchased)*; **20/day keyless** | Yes | `anysearch.domains`, `anysearch.sub-domains` *(free)* | 20+ structured vertical domains (academic, finance, CVEs, code, flights) |
 | **`tavily`** | **1,000 credits/mo free** *(then `$0.008`/cr)* | Yes *(batch)* | `tavily.map`, `tavily.crawl` | JS-heavy extraction, site Map → Crawl, `topic=news`, `include_answer` |
 | **`exa`** | **`$10`/mo free** *(then `$0.004–$0.012`)* | Yes *(batch)* | `exa.answer`, `exa.similar` | Semantic/neural ranking, category filters, similar pages, cited Q&A |
 | **`yuanbao`** | **2,000/mo free** *(then `¥0.02`)* | — | — | Fast direct REST (`~350ms`), CN/WeChat coverage, live vertical cards (`Mode=1`), automatic UTM dedup |
@@ -67,7 +68,7 @@ Install the searchmux skill from https://github.com/xiaohanyes/searchmux/release
 ### Option 2: Manual Download (Standalone Release Bundle — No Python Needed)
 
 1. Download the archive for your OS from **[GitHub Releases](https://github.com/xiaohanyes/searchmux/releases/latest)** (`searchmux-windows-x64.zip`, `searchmux-macos-arm64.tar.gz`, or `searchmux-linux-x64.tar.gz`) and extract it.
-2. **Ready out of the box** (works immediately with zero API keys via free `anysearch`, no `config init` required):
+2. **Ready out of the box** (works immediately with zero API keys via free `keenable` / `anysearch`, no `config init` required):
    ```bash
    # Windows (inside the extracted searchmux/ folder)
    .\searchmux.exe search "Python uv workspace lockfile"
@@ -126,7 +127,8 @@ uv tool install .    # or: pip install .
 .\searchmux.exe op exa.answer -o query="How does RRF ranking work?"
 .\searchmux.exe op exa.similar -o url=https://arxiv.org/abs/2601.00001 -o numResults=5
 
-# Manage providers, diagnostics & usage ledger (zero cost)
+# Manage providers, priority, diagnostics & usage ledger (zero cost)
+.\searchmux.exe config set-priority keenable,tavily,exa
 .\searchmux.exe config disable exa
 .\searchmux.exe config enable exa
 .\searchmux.exe providers
@@ -156,7 +158,7 @@ searchmux/
 
 ## Auto Routing & Paid Gate
 
-1. **Free tier first**: When `-p` is omitted, `auto` filters out disabled providers and `context7` (`corpus="docs"`), then orders eligible providers within their remaining free quota (`anysearch` → `tavily` → `exa` → `yuanbao`).
+1. **Custom priority or keyed-first free tier**: When `-p` is omitted, `auto` filters out disabled providers and `context7` (`corpus="docs"`). If `provider_priority` (or capability-specific `default_search_chain` / `default_fetch_chain`) is set in `config.toml`, listed providers run first in that exact order. Otherwise, providers with a configured API key in `credentials.toml` and remaining free quota run first (`keenable` → `anysearch` → `tavily` → `exa` → `yuanbao`), followed by keyless free providers (`keenable` → `anysearch` → `tavily`).
 2. **Paid fallback (opt-in only)**: Paid providers (e.g. `deepseek`, or overage beyond free quotas) are only considered when `allow_paid = true` is set by the human in `config.toml` (ordered cheapest first). Passing `--free` forces free-only even when `allow_paid = true`.
 3. **Failover**: Retryable failures (429, 5xx, timeout, network error, 0 results) — and single-provider 401/402 in `auto` mode — transparently fall back to the next provider. Pinning a single provider (`-p X`) never falls back.
 

@@ -29,9 +29,12 @@ circuit_breaker_threshold = 3    # 连续可重试失败次数达到阈值后熔
 circuit_breaker_seconds = 300    # 熔断持续时长（秒）
 chain_deadline_seconds = 35.0    # 单次命令总墙钟超时预算（秒）
 
-# 可选：自定义默认回退链与禁用厂商（留空则 auto 自动「免费优先 → 付费低价兜底」）
-# default_search_chain = ["anysearch", "tavily", "exa", "yuanbao", "deepseek"]
-# default_fetch_chain = ["anysearch", "tavily", "exa", "deepseek"]
+# 可选：自定义服务商优先级（按从高到低排列，同时作用于 search 与 fetch；留空则按「带 Key 免费优先 → 无 Key 免费 → 付费低价兜底」）
+# 也可用 `searchmux config set-priority keenable,anysearch,tavily` 快捷设置
+# provider_priority = ["keenable", "anysearch", "tavily", "exa", "yuanbao", "deepseek"]
+# 可选：分别覆盖 search / fetch 回退链（优先级高于 provider_priority）
+# default_search_chain = ["keenable", "anysearch", "tavily", "exa", "yuanbao", "deepseek"]
+# default_fetch_chain = ["keenable", "anysearch", "tavily", "exa", "deepseek"]
 # disabled_providers = []          # 也可用 `searchmux config disable/enable <provider>` 快捷开关
 
 [base_urls]
@@ -45,6 +48,7 @@ CREDENTIALS_TEMPLATE = """\
 # 也可通过 `searchmux config set-key <provider>` 交互写入
 
 [keys]
+# keenable = "keen_..."
 # deepseek = "sk-..."
 # yuanbao = "..."
 # anysearch = "..."
@@ -86,6 +90,7 @@ class AppConfig:
     circuit_breaker_seconds: int = 300
     chain_deadline_seconds: float = 35.0
     dns_timeout_seconds: float = 2.0
+    provider_priority: list[str] = field(default_factory=list)
     default_search_chain: list[str] = field(default_factory=list)
     default_fetch_chain: list[str] = field(default_factory=list)
     disabled_providers: set[str] = field(default_factory=set)
@@ -215,7 +220,48 @@ def write_credential_key(credentials_path: Path, provider_id: str, api_key: str 
 
 
 _DISABLED_LINE_RE = re.compile(r"^\s*#?\s*disabled_providers\s*=.*$")
+_PRIORITY_LINE_RE = re.compile(r"^\s*#?\s*provider_priority\s*=.*$")
 _TABLE_HEADER_RE = re.compile(r"^\s*\[.+\]\s*$")
+
+
+def _update_top_level_list_setting(
+    config_path: Path,
+    key: str,
+    line_re: re.Pattern[str],
+    values: list[str],
+) -> None:
+    """Update a top-level string-array key in config.toml while preserving comments and tables."""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    if not config_path.is_file():
+        config_path.write_text(CONFIG_TEMPLATE, encoding="utf-8")
+
+    rendered = f"{key} = [" + ", ".join(f'"{_escape_toml_string(p)}"' for p in values) + "]"
+    lines = config_path.read_text(encoding="utf-8").splitlines()
+    first_table_idx = next((i for i, ln in enumerate(lines) if _TABLE_HEADER_RE.match(ln)), len(lines))
+
+    # Look only in the top-level section (before the first [table]) so we never mutate inside [base_urls]
+    active_idx: int | None = None
+    commented_idx: int | None = None
+    for i in range(first_table_idx):
+        ln = lines[i]
+        if line_re.match(ln):
+            if ln.lstrip().startswith("#"):
+                if commented_idx is None:
+                    commented_idx = i
+            else:
+                active_idx = i
+                break
+
+    if active_idx is not None:
+        lines[active_idx] = rendered
+    elif commented_idx is not None:
+        lines[commented_idx] = rendered
+    else:
+        lines.insert(first_table_idx, rendered)
+
+    new_text = "\n".join(lines) + "\n"
+    tomllib.loads(new_text)
+    config_path.write_text(new_text, encoding="utf-8")
 
 
 def set_provider_disabled(config_path: Path, provider_id: str, *, disabled: bool) -> list[str]:
@@ -237,35 +283,14 @@ def set_provider_disabled(config_path: Path, provider_id: str, *, disabled: bool
     else:
         current.discard(pid)
     updated = sorted(current)
-    rendered = "disabled_providers = [" + ", ".join(f'"{_escape_toml_string(p)}"' for p in updated) + "]"
+    _update_top_level_list_setting(config_path, "disabled_providers", _DISABLED_LINE_RE, updated)
+    return updated
 
-    lines = config_path.read_text(encoding="utf-8").splitlines()
-    first_table_idx = next((i for i, ln in enumerate(lines) if _TABLE_HEADER_RE.match(ln)), len(lines))
 
-    # Look only in the top-level section (before the first [table]) so we never mutate inside [base_urls]
-    active_idx: int | None = None
-    commented_idx: int | None = None
-    for i in range(first_table_idx):
-        ln = lines[i]
-        if _DISABLED_LINE_RE.match(ln):
-            if ln.lstrip().startswith("#"):
-                if commented_idx is None:
-                    commented_idx = i
-            else:
-                active_idx = i
-                break
-
-    if active_idx is not None:
-        lines[active_idx] = rendered
-    elif commented_idx is not None:
-        lines[commented_idx] = rendered
-    else:
-        lines.insert(first_table_idx, rendered)
-
-    new_text = "\n".join(lines) + "\n"
-    # Sanity-check generated TOML before writing
-    tomllib.loads(new_text)
-    config_path.write_text(new_text, encoding="utf-8")
+def set_provider_priority(config_path: Path, providers: list[str]) -> list[str]:
+    """Set or clear provider_priority in config.toml while preserving comments and other settings."""
+    updated = list(dict.fromkeys(p.strip().lower() for p in providers if p.strip()))
+    _update_top_level_list_setting(config_path, "provider_priority", _PRIORITY_LINE_RE, updated)
     return updated
 
 
@@ -306,10 +331,18 @@ def load_config(config_dir: Path | None = None) -> AppConfig:
         cfg.circuit_breaker_seconds = max(1, _parse_int(raw["circuit_breaker_seconds"], 300))
     if "chain_deadline_seconds" in raw:
         cfg.chain_deadline_seconds = max(1.0, _parse_float(raw["chain_deadline_seconds"], 35.0))
+    if isinstance(raw.get("provider_priority"), list):
+        cfg.provider_priority = list(
+            dict.fromkeys(str(x).strip().lower() for x in raw["provider_priority"] if str(x).strip())
+        )
     if isinstance(raw.get("default_search_chain"), list):
-        cfg.default_search_chain = [str(x).strip().lower() for x in raw["default_search_chain"] if str(x).strip()]
+        cfg.default_search_chain = list(
+            dict.fromkeys(str(x).strip().lower() for x in raw["default_search_chain"] if str(x).strip())
+        )
     if isinstance(raw.get("default_fetch_chain"), list):
-        cfg.default_fetch_chain = [str(x).strip().lower() for x in raw["default_fetch_chain"] if str(x).strip()]
+        cfg.default_fetch_chain = list(
+            dict.fromkeys(str(x).strip().lower() for x in raw["default_fetch_chain"] if str(x).strip())
+        )
     if isinstance(raw.get("disabled_providers"), list):
         cfg.disabled_providers = {str(x).strip().lower() for x in raw["disabled_providers"] if str(x).strip()}
 

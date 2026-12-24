@@ -62,11 +62,16 @@ def test_removed_flags_rejected_and_long_content_not_truncated(isolated_env: Pat
     assert "truncated" not in fetched.result.to_dict()
 
 
-def test_auto_mode_prefers_free_providers_even_when_allow_paid_true_and_keyed_anysearch(isolated_env: Path) -> None:
+def test_auto_mode_prefers_keyed_free_then_keyless_free_over_paid(isolated_env: Path) -> None:
     calls: list[tuple[str, str | None]] = []
 
     def handler(request: HttpRequest) -> HttpResponse:
-        calls.append((request.url.host, request.headers.get("authorization")))
+        calls.append((request.url.host, request.headers.get("authorization") or request.headers.get("x-api-key")))
+        if request.url.host == "api.exa.ai":
+            return HttpResponse(
+                200,
+                json={"results": [{"title": "Free Keyed Exa", "url": "https://e.com", "highlights": ["ok"]}]},
+            )
         if request.url.host == "api.anysearch.com":
             return HttpResponse(
                 200,
@@ -79,7 +84,8 @@ def test_auto_mode_prefers_free_providers_even_when_allow_paid_true_and_keyed_an
             )
         return HttpResponse(404)
 
-    # Even with DeepSeek + AnySearch + Exa keys AND allow_paid=True, auto MUST pick free AnySearch (anonymous) first!
+    # 1. With DeepSeek (paid) + AnySearch (keyed free, priority 10) + Exa (keyed free, priority 30) AND allow_paid=True:
+    # auto MUST pick keyed free AnySearch (#2 overall, ahead of Exa and paid DeepSeek)!
     rt = make_runtime(
         isolated_env,
         handler,
@@ -89,8 +95,24 @@ def test_auto_mode_prefers_free_providers_even_when_allow_paid_true_and_keyed_an
     resp = rt.router.search(SearchRequest(query="hello"))
     assert resp.ok is True
     assert resp.provider == "anysearch"
-    assert resp.mode == "anonymous"
+    assert resp.mode == "keyed"
     assert resp.cost.amount == 0.0
+    assert calls == [("api.anysearch.com", "Bearer as-key-123")]
+
+    # 2. Without any keyed free providers (only paid DeepSeek):
+    # auto still picks free anonymous AnySearch (keenable disabled) over paid DeepSeek!
+    calls.clear()
+    rt_anon = make_runtime(
+        isolated_env,
+        handler,
+        keys={"deepseek": "sk-ds-key"},
+        config_overrides={"allow_paid": True, "disabled_providers": {"keenable"}},
+    )
+    resp2 = rt_anon.router.search(SearchRequest(query="hello"))
+    assert resp2.ok is True
+    assert resp2.provider == "anysearch"
+    assert resp2.mode == "anonymous"
+    assert resp2.cost.amount == 0.0
     assert calls == [("api.anysearch.com", None)]
 
 
@@ -108,8 +130,12 @@ def test_auto_mode_demotes_exhausted_free_provider_and_falls_back_on_401_402(iso
             )
         return HttpResponse(404)
 
-    rt = make_runtime(isolated_env, handler, keys={"yuanbao": "yb-key"}, config_overrides={"allow_paid": True})
-    # Free tier priority is anysearch -> tavily -> exa -> yuanbao; 402 on anysearch falls back to tavily
+    # With keenable disabled and no keys configured, keyless order is anysearch -> tavily; 402 on anysearch falls back to tavily
+    rt = make_runtime(
+        isolated_env,
+        handler,
+        config_overrides={"allow_paid": True, "disabled_providers": {"keenable"}},
+    )
     resp = rt.router.search(SearchRequest(query="新闻"))
     assert resp.ok is True
     assert resp.provider == "tavily"
@@ -392,3 +418,118 @@ def test_exa_currency_pool_free_quota_monthly_reset_and_auto_priority(isolated_e
     # On Dec 1, monthly $10 credit pool resets -> balanced is free again!
     c_reset = estimate_cost(exa_m, operation="search", mode="keyed", results=5, quality="balanced", store=month_store, now=dec_01)
     assert c_reset.amount == 0.0 and c_reset.quota_units == 0.007
+
+
+def test_keyed_first_and_keenable_default_priority_in_auto_mode(isolated_env: Path) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: HttpRequest) -> HttpResponse:
+        calls.append((request.url.host, request.url.path))
+        if request.url.host == "api.keenable.ai":
+            return HttpResponse(
+                200,
+                json={"results": [{"title": "Keen", "url": "https://k.example", "snippet": "k"}]},
+            )
+        if request.url.host == "api.anysearch.com":
+            return HttpResponse(
+                200,
+                json={"code": 0, "data": {"results": [{"title": "Any", "url": "https://a.example", "snippet": "a"}]}},
+            )
+        if request.url.host == "api.tavily.com":
+            return HttpResponse(
+                200,
+                json={"results": [{"title": "Tav", "url": "https://t.example", "content": "t"}]},
+            )
+        if request.url.host == "api.wsa.cloud.tencent.com":
+            return HttpResponse(
+                200,
+                json={"Pages": [{"title": "YB", "url": "https://y.example", "passage": "y"}]},
+            )
+        return HttpResponse(404)
+
+    # 1. No keys configured -> Keenable (priority 5) beats AnySearch (10) & Tavily (20) in anonymous mode
+    rt_no_keys = make_runtime(isolated_env, handler)
+    r0 = rt_no_keys.router.search(SearchRequest(query="q"))
+    assert r0.ok and r0.provider == "keenable" and r0.mode == "anonymous"
+    assert calls == [("api.keenable.ai", "/v1/search/public")]
+
+    # 2. Only Yuanbao key configured -> keyed Yuanbao runs BEFORE keyless Keenable!
+    calls.clear()
+    rt_yb = make_runtime(isolated_env, handler, keys={"yuanbao": "yb-token"})
+    r1 = rt_yb.router.search(SearchRequest(query="q"))
+    assert r1.ok and r1.provider == "yuanbao" and r1.mode == "keyed"
+    assert calls == [("api.wsa.cloud.tencent.com", "/SearchPro")]
+
+    # 3. Keenable + AnySearch + Tavily keys -> Keenable (#1, priority 5) runs first
+    calls.clear()
+    rt_all = make_runtime(
+        isolated_env,
+        handler,
+        keys={"keenable": "keen_k", "anysearch": "as_k", "tavily": "tvly_k"},
+    )
+    r2 = rt_all.router.search(SearchRequest(query="q"))
+    assert r2.ok and r2.provider == "keenable" and r2.mode == "keyed"
+    assert calls == [("api.keenable.ai", "/v1/search")]
+
+    # 4. AnySearch + Tavily keys (no Keenable key) -> keyed AnySearch (#2, priority 10) beats keyed Tavily (20) and keyless Keenable!
+    calls.clear()
+    rt_as = make_runtime(isolated_env, handler, keys={"anysearch": "as_k", "tavily": "tvly_k"})
+    r3 = rt_as.router.search(SearchRequest(query="q"))
+    assert r3.ok and r3.provider == "anysearch" and r3.mode == "keyed"
+    assert calls == [("api.anysearch.com", "/v1/search")]
+
+
+def test_configurable_provider_priority_in_config_toml_and_cli(isolated_env: Path) -> None:
+    runner = CliRunner()
+    skill_dir = isolated_env / "prio-skill"
+    assert runner.invoke(cli, ["-c", str(skill_dir), "config", "init"]).exit_code == 0
+
+    # Set priority via CLI (comma-separated) and verify config.toml & config show & providers order
+    p_set = runner.invoke(cli, ["-c", str(skill_dir), "config", "set-priority", "tavily,keenable"])
+    assert p_set.exit_code == 0
+    assert json.loads(p_set.stdout)["provider_priority"] == ["tavily", "keenable"]
+    assert load_config(skill_dir).provider_priority == ["tavily", "keenable"]
+
+    show_data = json.loads(runner.invoke(cli, ["-c", str(skill_dir), "config", "show"]).stdout)
+    assert show_data["settings"]["provider_priority"] == ["tavily", "keenable"]
+
+    prov_data = json.loads(runner.invoke(cli, ["-c", str(skill_dir), "providers"]).stdout)
+    assert [p["id"] for p in prov_data["providers"][:2]] == ["tavily", "keenable"]
+
+    calls: list[str] = []
+
+    def handler(request: HttpRequest) -> HttpResponse:
+        calls.append(f"{request.url.host}{request.url.path}")
+        if request.url.host == "api.tavily.com" and request.url.path == "/search":
+            return HttpResponse(200, json={"results": [{"title": "T", "url": "https://t.ex", "content": "t"}]})
+        if request.url.host == "api.tavily.com" and request.url.path == "/extract":
+            return HttpResponse(200, json={"results": [{"url": "https://1.1.1.1/p", "title": "T", "raw_content": "body"}]})
+        if request.url.host == "api.keenable.ai":
+            return HttpResponse(503, text="down")
+        if request.url.host == "api.exa.ai" and request.url.path == "/search":
+            return HttpResponse(200, json={"results": [{"title": "E", "url": "https://e.ex", "highlights": ["e"]}]})
+        return HttpResponse(404)
+
+    # Even though Keenable has a key and Tavily does not, explicit provider_priority=["tavily", "keenable"] puts Tavily first for BOTH search and fetch!
+    rt = make_runtime(isolated_env, handler, config_file=skill_dir, keys={"keenable": "keen_k", "exa": "exa_k"})
+    s_res = rt.router.search(SearchRequest(query="hello"))
+    assert s_res.ok and s_res.provider == "tavily"
+    f_res = rt.router.fetch(FetchRequest(url="https://1.1.1.1/p"))
+    assert f_res.ok and f_res.provider == "tavily"
+
+    # Partial priority: provider_priority=["keenable"] where keenable fails -> unlisted tail still prefers keyed Exa over keyless AnySearch/Tavily!
+    calls.clear()
+    rt_partial = make_runtime(
+        isolated_env,
+        handler,
+        keys={"keenable": "keen_k", "exa": "exa_k"},
+        config_overrides={"provider_priority": ["keenable"]},
+    )
+    s_fb = rt_partial.router.search(SearchRequest(query="fallback"))
+    assert s_fb.ok and s_fb.provider == "exa" and s_fb.mode == "keyed"
+    assert calls == ["api.keenable.ai/v1/search", "api.exa.ai/search"]
+
+    # Clear priority resets back to []
+    p_clr = runner.invoke(cli, ["-c", str(skill_dir), "config", "set-priority", "--clear"])
+    assert p_clr.exit_code == 0
+    assert load_config(skill_dir).provider_priority == []
