@@ -104,6 +104,8 @@ class AnySearchAdapter(BaseAdapter):
 
         for k, v in req.provider_opts.items():
             payload[k] = parse_opt_value(v)
+        if isinstance(payload.get("queries"), list) and payload["queries"]:
+            payload.pop("query", None)
 
         resp = self.send(
             client_factory,
@@ -121,6 +123,9 @@ class AnySearchAdapter(BaseAdapter):
         rows_raw = result_container(data, "data.results", provider=self.id)
         if req.raw:
             self._last_raw = clean_raw_payload({"results": rows_raw[:limit]})
+        inner_data = data.get("data") if isinstance(data, dict) else None
+        if isinstance(inner_data, dict) and isinstance(inner_data.get("metadata"), dict) and inner_data["metadata"]:
+            self._last_meta = inner_data["metadata"]
 
         items: list[SearchItem] = []
         for row in rows_raw[:limit]:
@@ -130,8 +135,12 @@ class AnySearchAdapter(BaseAdapter):
             if not url:
                 continue
             snippet = str(row.get("snippet") or row.get("summary") or "")
-            if not snippet and row.get("content"):
-                snippet = str(row.get("content"))[:300]
+            raw_content = str(row.get("content") or "").strip()
+            content_out: str | None = None
+            if not snippet and raw_content:
+                snippet = raw_content
+            elif raw_content and raw_content != snippet.strip():
+                content_out = raw_content
             score_raw = row.get("score")
             via_raw = row.get("source") or row.get("engine") or row.get("via")
             published_raw = row.get("published_at") or row.get("published")
@@ -144,6 +153,7 @@ class AnySearchAdapter(BaseAdapter):
                     published=str(published_raw) if published_raw else None,
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=str(via_raw) if via_raw else None,
+                    content=content_out,
                 )
             )
         return items, warnings

@@ -91,24 +91,25 @@ class DeepSeekAdapter(BaseAdapter):
             else:
                 warnings.append(f"deepseek: unsupported --recency={req.recency} (expected day/week/month/year)")
 
-        if req.quality != "balanced":
-            warnings.append(f"deepseek: --quality={req.quality} has no distinct tier; using standard search")
+        quality = req.quality.lower()
+        if quality == "fast":
+            warnings.append("deepseek: --quality=fast has no distinct tier; using standard search")
 
         count = max(1, min(req.limit, self.manifest.limits.max_results))
-        need_content = (
-            bool(parse_opt_value(req.provider_opts["need_content"]))
-            if "need_content" in req.provider_opts
-            else False
-        )
+        if "need_content" in req.provider_opts:
+            need_content = bool(parse_opt_value(req.provider_opts["need_content"]))
+        else:
+            # DeepSeek /v1/tools/search is flat-rate even with need_content=true; enable automatically on --quality deep
+            need_content = quality == "deep"
         payload: dict[str, Any] = {
             "query": query,
             "count": count,
             "need_content": need_content,
         }
-        if ori := req.provider_opts.get("ori_question"):
-            payload["ori_question"] = ori
-        if loc := req.provider_opts.get("localization"):
-            payload["localization"] = loc
+        for k, v in req.provider_opts.items():
+            if k == "need_content":
+                continue
+            payload[k] = parse_opt_value(v)
 
         resp = self.send(
             client_factory,
@@ -135,6 +136,8 @@ class DeepSeekAdapter(BaseAdapter):
             score_val = row.get("rerank_score")
             # DeepSeek provides a rich LLM-oriented `summary` alongside short UI `snippet`
             best_snippet = str(row.get("summary") or row.get("snippet") or "")
+            raw_content = row.get("content")
+            content_out = str(raw_content) if isinstance(raw_content, str) and raw_content.strip() else None
             items.append(
                 SearchItem(
                     provider=self.id,
@@ -144,6 +147,7 @@ class DeepSeekAdapter(BaseAdapter):
                     published=str(row["date"]) if row.get("date") else None,
                     score=float(score_val) if isinstance(score_val, (int, float)) else None,
                     via=None,
+                    content=content_out,
                 )
             )
         return items, warnings

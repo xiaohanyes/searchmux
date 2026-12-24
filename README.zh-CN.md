@@ -43,7 +43,7 @@
 |---|---|:---:|---|---|
 | **`keenable`** | **带 Key 100,000 次/月免费** *（超出 `$0.004`/次）*；**无 Key `/public` 免费** *（按 IP 限流）* | 支持 *（批量：带 Key 20 / 无 Key 10）* | — | 默认最高优先级；语义搜索最高 `-n 50`、`realtime`/`pro` 模式、日期/站点过滤、支持 `prompt`/`schema` 抓取提炼 |
 | **`anysearch`** | **带 Key 1,000 次/天免费** *（GitHub/`.edu` 认证 2,000 次/天；若购有 Pro 包则优先扣 Pro）*；**无 Key 20 次/天** | 支持 | `anysearch.domains`、`anysearch.sub-domains` *（免费）* | 20+ 个结构化垂类数据源（学术、金融、CVE、代码、航班等） |
-| **`tavily`** | **1,000 credits/月免费** *（超出 `$0.008`/cr）* | 支持 *（批量）* | `tavily.map`、`tavily.crawl` | 重 JS 页面提取、整站 Map → Crawl、`topic=news`、`include_answer` |
+| **`tavily`** | **1,000 credits/月免费** *（超出 `$0.008`/cr）* | 支持 *（自动分片批量）* | `tavily.map`、`tavily.crawl`、`tavily.research`、`tavily.research-status` | 重 JS 页面提取、整站 Map → Crawl、自主深度调研 Research、`ultra-fast` 极速档、`include_answer`、`include_raw_content` |
 | **`exa`** | **`$10`/月免费池** *（超出 `$0.004–$0.012`）* | 支持 *（批量）* | `exa.answer`、`exa.similar` | 语义/神经排序、类别过滤、按 URL 找相似页、带引用问答 |
 | **`yuanbao`** | **2,000 次/月免费** *（超出 `¥0.02`）* | — | — | 直连 REST 极速响应（`~350ms`）、中文/微信生态、实时垂直卡片（`Mode=1`）、自动 UTM 去重 |
 | **`deepseek`** | **付费 `¥0.005`/次** *（需 `allow_paid = true`）* | 支持 | — | 一口价支持 `-n 50`、高密度长摘要 `summary`、精确发布日期、原生搜索算子 |

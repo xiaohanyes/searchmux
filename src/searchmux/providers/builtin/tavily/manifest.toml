@@ -2,7 +2,7 @@ id = "tavily"
 display_name = "Tavily"
 capabilities = ["search", "fetch"]
 corpus = "general"
-ops = ["map", "crawl"]
+ops = ["map", "crawl", "research", "research-status"]
 region = "global"
 base_url = "https://api.tavily.com"
 probe_path = "/search"
@@ -21,9 +21,9 @@ account = "1000/month"
 consume_order = "free_first"
 
 [timeouts]
-search = 20.0
-fetch = 25.0
-op = 25.0
+search = 25.0
+fetch = 35.0
+op = 60.0
 
 [limits]
 max_results = 20
@@ -65,6 +65,17 @@ quota_units_base = 1.0
 base = 0.016
 quota_units_base = 2.0
 
+[pricing.ops.research]
+# Dynamic credits: mini=4..110 cr, pro=15..250 cr; conservative min estimate = 4 credits ($0.032)
+base = 0.032
+quota_units_base = 4.0
+
+[pricing.ops.research-status]
+base = 0.0
+quota_units_base = 0.0
+
 [ops_help]
 map = "Generate site URL map (requires key; -o url=https://... [-o max_depth=2])"
 crawl = "Crawl site pages under a URL (requires key; -o url=https://... [-o limit=10])"
+research = "Start autonomous deep research task (requires key; -o input=\"...\" [-o model=auto|mini|pro])"
+research-status = "Poll Tavily research task status/report (requires key; -o request_id=<id>)"

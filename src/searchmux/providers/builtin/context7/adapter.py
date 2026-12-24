@@ -91,6 +91,10 @@ class Context7Adapter(BaseAdapter):
         lang = req.provider_opts.get("language") or req.lang
         if lang:
             params["language"] = lang.strip()
+        for k, v in req.provider_opts.items():
+            if k in ("library", "version", "language"):
+                continue
+            params[k] = str(v).strip()
 
         resp = self.send(
             client_factory,
@@ -242,7 +246,8 @@ class Context7Adapter(BaseAdapter):
             "url": req.url,
             "type": "json",
         }
-        if q := req.provider_opts.get("query"):
+        q = req.provider_opts.get("query") or req.provider_opts.get("question")
+        if q:
             params["query"] = q
         if tok := req.provider_opts.get("tokens"):
             try:
@@ -253,6 +258,10 @@ class Context7Adapter(BaseAdapter):
         if off := req.provider_opts.get("offset"):
             if off.isdigit():
                 params["offset"] = int(off)
+        for k, v in req.provider_opts.items():
+            if k in ("query", "question", "tokens", "offset"):
+                continue
+            params[k] = str(v).strip()
 
         resp = self.send(
             client_factory,

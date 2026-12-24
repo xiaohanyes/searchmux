@@ -43,7 +43,7 @@ All 6 general providers can search any web topic and support `fetch` (except `yu
 |---|---|:---:|---|---|
 | **`keenable`** | **100,000 req/mo free w/ key** *(then `$0.004`/req)*; **keyless `/public` free** *(per-IP pool)* | Yes *(batch: 20 keyed / 10 keyless)* | — | Default top priority; semantic search up to `-n 50`, `realtime`/`pro` modes, date/site filters, LLM prompt/schema fetch extraction |
 | **`anysearch`** | **1,000/day free w/ key** *(2,000/day w/ GitHub/`.edu`; Pro pack deducts first if purchased)*; **20/day keyless** | Yes | `anysearch.domains`, `anysearch.sub-domains` *(free)* | 20+ structured vertical domains (academic, finance, CVEs, code, flights) |
-| **`tavily`** | **1,000 credits/mo free** *(then `$0.008`/cr)* | Yes *(batch)* | `tavily.map`, `tavily.crawl` | JS-heavy extraction, site Map → Crawl, `topic=news`, `include_answer` |
+| **`tavily`** | **1,000 credits/mo free** *(then `$0.008`/cr)* | Yes *(chunked batch)* | `tavily.map`, `tavily.crawl`, `tavily.research`, `tavily.research-status` | JS-heavy extraction, site Map → Crawl, autonomous Research Agent, `ultra-fast` depth, `include_answer`, `include_raw_content` |
 | **`exa`** | **`$10`/mo free** *(then `$0.004–$0.012`)* | Yes *(batch)* | `exa.answer`, `exa.similar` | Semantic/neural ranking, category filters, similar pages, cited Q&A |
 | **`yuanbao`** | **2,000/mo free** *(then `¥0.02`)* | — | — | Fast direct REST (`~350ms`), CN/WeChat coverage, live vertical cards (`Mode=1`), automatic UTM dedup |
 | **`deepseek`** | **Paid `¥0.005`/call** *(`allow_paid = true`)* | Yes | — | Flat rate up to `-n 50`, rich LLM `summary`, reliable dates, search operators |

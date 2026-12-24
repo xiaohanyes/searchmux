@@ -18,7 +18,7 @@ Default: omit -p -> auto uses provider_priority if set, else keyed-free -> keyle
 Providers (free/cost | additional strengths):
   keenable  100k/mo w/ key   keyless /public too; fast batch fetch (up to 20 URLs), prompt/schema
   anysearch 1000/day w/ key  20/day keyless; +20+ verticals (op:domains,sub-domains)
-  tavily    1000 cr/mo free  +JS batch fetch, site map/crawl (op:map,crawl)
+  tavily    1000 cr/mo free  +JS batch fetch, map/crawl/research (op:map,crawl,research)
   exa       $10/mo free      +semantic/category, similar/answer (op:answer,similar)
   yuanbao   2000/mo free     +fast REST, CN/WeChat, live cards Mode=1 (search only)
   deepseek  ¥0.005/call      +flat bulk (-n 50), rich LLM summary (needs allow_paid=true)

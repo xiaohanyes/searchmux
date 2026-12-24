@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -70,6 +71,7 @@ class StateStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock = threading.Lock()
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -155,7 +157,7 @@ class StateStore:
         ts: float | None = None,
     ) -> None:
         now = time.time() if ts is None else ts
-        with self._connect() as conn:
+        with self._write_lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO usage_ledger
@@ -330,7 +332,7 @@ class StateStore:
         key = self._url_hash(cache_key if cache_key is not None else url)
         orig_len = len(content) if original_length is None else int(original_length)
         meta_json = json.dumps(meta, ensure_ascii=False) if meta else None
-        with self._connect() as conn:
+        with self._write_lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO fetch_cache
@@ -390,44 +392,45 @@ class StateStore:
         now: float | None = None,
     ) -> HealthRecord:
         ts = time.time() if now is None else now
-        existing = self.get_health(provider, channel)
-        failures = 0 if reachable else ((existing.consecutive_failures if existing else 0) + 1)
-        open_until = ts + circuit_seconds if (not reachable and failures >= circuit_threshold) else 0.0
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO health_state
-                    (provider, channel, reachable, dns_ok, tcp_ok, https_ok, is_fake_ip,
-                     latency_ms, error, checked_at, consecutive_failures, circuit_open_until)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(provider, channel) DO UPDATE SET
-                    reachable = excluded.reachable,
-                    dns_ok = excluded.dns_ok,
-                    tcp_ok = excluded.tcp_ok,
-                    https_ok = excluded.https_ok,
-                    is_fake_ip = excluded.is_fake_ip,
-                    latency_ms = excluded.latency_ms,
-                    error = excluded.error,
-                    checked_at = excluded.checked_at,
-                    consecutive_failures = excluded.consecutive_failures,
-                    circuit_open_until = excluded.circuit_open_until
-                """,
-                (
-                    provider,
-                    channel,
-                    1 if reachable else 0,
-                    1 if dns_ok else 0,
-                    1 if tcp_ok else 0,
-                    1 if https_ok else 0,
-                    1 if is_fake_ip else 0,
-                    int(latency_ms),
-                    error,
-                    ts,
-                    failures,
-                    open_until,
-                ),
-            )
-        return self.get_health(provider, channel)  # type: ignore[return-value]
+        with self._write_lock:
+            existing = self.get_health(provider, channel)
+            failures = 0 if reachable else ((existing.consecutive_failures if existing else 0) + 1)
+            open_until = ts + circuit_seconds if (not reachable and failures >= circuit_threshold) else 0.0
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO health_state
+                        (provider, channel, reachable, dns_ok, tcp_ok, https_ok, is_fake_ip,
+                         latency_ms, error, checked_at, consecutive_failures, circuit_open_until)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(provider, channel) DO UPDATE SET
+                        reachable = excluded.reachable,
+                        dns_ok = excluded.dns_ok,
+                        tcp_ok = excluded.tcp_ok,
+                        https_ok = excluded.https_ok,
+                        is_fake_ip = excluded.is_fake_ip,
+                        latency_ms = excluded.latency_ms,
+                        error = excluded.error,
+                        checked_at = excluded.checked_at,
+                        consecutive_failures = excluded.consecutive_failures,
+                        circuit_open_until = excluded.circuit_open_until
+                    """,
+                    (
+                        provider,
+                        channel,
+                        1 if reachable else 0,
+                        1 if dns_ok else 0,
+                        1 if tcp_ok else 0,
+                        1 if https_ok else 0,
+                        1 if is_fake_ip else 0,
+                        int(latency_ms),
+                        error,
+                        ts,
+                        failures,
+                        open_until,
+                    ),
+                )
+            return self.get_health(provider, channel)  # type: ignore[return-value]
 
     def record_call_outcome(
         self,
@@ -440,22 +443,23 @@ class StateStore:
         now: float | None = None,
     ) -> None:
         ts = time.time() if now is None else now
-        existing = self.get_health(provider, channel)
-        failures = 0 if ok else ((existing.consecutive_failures if existing else 0) + 1)
-        open_until = ts + open_seconds if (not ok and failures >= threshold) else 0.0
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO health_state
-                    (provider, channel, reachable, checked_at, consecutive_failures, circuit_open_until)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(provider, channel) DO UPDATE SET
-                    reachable = CASE WHEN excluded.consecutive_failures = 0 THEN 1 ELSE health_state.reachable END,
-                    consecutive_failures = excluded.consecutive_failures,
-                    circuit_open_until = excluded.circuit_open_until
-                """,
-                (provider, channel, 1 if ok else 0, existing.checked_at if existing else 0.0, failures, open_until),
-            )
+        with self._write_lock:
+            existing = self.get_health(provider, channel)
+            failures = 0 if ok else ((existing.consecutive_failures if existing else 0) + 1)
+            open_until = ts + open_seconds if (not ok and failures >= threshold) else 0.0
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO health_state
+                        (provider, channel, reachable, checked_at, consecutive_failures, circuit_open_until)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(provider, channel) DO UPDATE SET
+                        reachable = CASE WHEN excluded.consecutive_failures = 0 THEN 1 ELSE health_state.reachable END,
+                        consecutive_failures = excluded.consecutive_failures,
+                        circuit_open_until = excluded.circuit_open_until
+                    """,
+                    (provider, channel, 1 if ok else 0, existing.checked_at if existing else 0.0, failures, open_until),
+                )
 
     def is_circuit_open(self, provider: str, channel: str, *, now: float | None = None) -> bool:
         ts = time.time() if now is None else now

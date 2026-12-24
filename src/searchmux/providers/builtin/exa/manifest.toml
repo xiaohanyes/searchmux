@@ -23,9 +23,9 @@ account = "10 USD/month"
 consume_order = "free_first"
 
 [timeouts]
-search = 20.0
-fetch = 20.0
-op = 25.0
+search = 30.0
+fetch = 30.0
+op = 35.0
 
 [limits]
 max_results = 100

@@ -20,9 +20,9 @@ account = ""
 consume_order = "paid_first"
 
 [timeouts]
-search = 8.0
-fetch = 12.0
-op = 12.0
+search = 15.0
+fetch = 20.0
+op = 20.0
 
 [limits]
 max_results = 50

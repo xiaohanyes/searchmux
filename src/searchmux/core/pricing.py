@@ -76,6 +76,14 @@ def compute_quota_units(
     if tier.quota_units_base > 0.0 or tier.quota_units_per_page > 0.0:
         units = tier.quota_units_base * multiplier + max(0, int(pages)) * tier.quota_units_per_page
         return round(max(0.0, units), 6)
+    if (
+        operation == "op"
+        and tier.base == 0.0
+        and tier.per_result == 0.0
+        and tier.per_page == 0.0
+        and tier.per_token == 0.0
+    ):
+        return 0.0
     if operation == "fetch" and pages > 0:
         return float(pages)
     return 1.0

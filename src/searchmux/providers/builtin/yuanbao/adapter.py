@@ -166,7 +166,7 @@ class YuanbaoAdapter(BaseAdapter):
         for k, v in req.provider_opts.items():
             if k.lower() == "edition":
                 continue
-            if edition == "express" and k in ("Cnt", "Mode", "Industry"):
+            if edition == "express" and k in ("Cnt", "Mode", "Industry", "Deeplinks"):
                 warnings.append(f"yuanbao: express edition ignores {k}")
                 continue
             body[k] = parse_opt_value(v)
@@ -193,6 +193,14 @@ class YuanbaoAdapter(BaseAdapter):
             raise _classify_api_error(payload, provider=self.id, status=resp.status_code)
 
         pages = _extract_pages(payload, self.id)
+        meta: dict[str, Any] = {}
+        if payload.get("Version"):
+            meta["version"] = payload["Version"]
+        if payload.get("Msg") and str(payload["Msg"]).strip().lower() not in ("ok", "success"):
+            meta["msg"] = payload["Msg"]
+        self._last_meta = meta or None
+
+        need_content = bool(body.get("NeedContent"))
         seen_urls: set[str] = set()
         kept_pages: list[dict[str, Any]] = []
         items: list[SearchItem] = []
@@ -208,7 +216,17 @@ class YuanbaoAdapter(BaseAdapter):
 
             passage = str(page.get("passage") or "").strip()
             content_txt = str(page.get("content") or "").strip()
-            snippet_out = content_txt if len(content_txt) > len(passage) else (passage or content_txt)
+            content_out: str | None = None
+            if need_content and content_txt:
+                snippet_out = passage or content_txt
+                if (
+                    passage
+                    and len(content_txt) > len(passage)
+                    and " ".join(content_txt.split()) != " ".join(passage.split())
+                ):
+                    content_out = content_txt
+            else:
+                snippet_out = content_txt if len(content_txt) > len(passage) else (passage or content_txt)
             score_raw = page.get("score")
             items.append(
                 SearchItem(
@@ -219,6 +237,7 @@ class YuanbaoAdapter(BaseAdapter):
                     published=str(page["date"]) if page.get("date") else None,
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=None,
+                    content=content_out,
                 )
             )
             if len(items) >= limit:

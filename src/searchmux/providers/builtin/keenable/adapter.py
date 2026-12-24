@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 from typing import Any
 
 from searchmux.core.http import HttpClientFactory, HttpResponse
@@ -336,12 +337,9 @@ class KeenableAdapter(BaseAdapter):
         # Keyed /v1/fetch allows up to 20 URLs/call; keyless /v1/fetch/public allows up to 10 URLs/call
         max_chunk = 10 if mode == "anonymous" else 20
         endpoint = self._endpoint("/v1/fetch", mode)
-        succeeded: dict[str, FetchItem] = {}
-        failed: dict[str, str] = {}
-        warnings: list[str] = []
+        chunks = [urls[i : i + max_chunk] for i in range(0, len(urls), max_chunk)]
 
-        for start in range(0, len(urls), max_chunk):
-            chunk = urls[start : start + max_chunk]
+        def _fetch_chunk(chunk: list[str]) -> tuple[dict[str, FetchItem], dict[str, str]]:
             payload = self._build_fetch_payload(chunk, req_template.provider_opts)
             resp = self.send(
                 client_factory,
@@ -355,24 +353,41 @@ class KeenableAdapter(BaseAdapter):
             )
             data = parse_json_response(resp, provider=self.id)
             rows = result_container(data, "results", provider=self.id)
+            chunk_ok: dict[str, FetchItem] = {}
+            chunk_fail: dict[str, str] = {}
 
             for idx, req_url in enumerate(chunk):
                 if idx >= len(rows) or not isinstance(rows[idx], dict):
-                    failed[req_url] = "no content returned"
+                    chunk_fail[req_url] = "no content returned"
                     continue
                 row = rows[idx]
                 if isinstance(row.get("error"), dict):
                     err = row["error"]
                     code = str(err.get("code") or "").strip()
                     msg = str(err.get("message") or err.get("error") or "extraction failed").strip()
-                    failed[req_url] = f"{code}: {msg}" if code and code not in msg else msg
+                    chunk_fail[req_url] = f"{code}: {msg}" if code and code not in msg else msg
                     continue
                 if row.get("status") not in (None, "ok"):
-                    failed[req_url] = f"status={row.get('status')}"
+                    chunk_fail[req_url] = f"status={row.get('status')}"
                     continue
                 try:
-                    succeeded[req_url] = self._row_to_fetch_item(row, req_url)
+                    chunk_ok[req_url] = self._row_to_fetch_item(row, req_url)
                 except ProviderError as exc:
-                    failed[req_url] = exc.message
+                    chunk_fail[req_url] = exc.message
+            return chunk_ok, chunk_fail
+
+        succeeded: dict[str, FetchItem] = {}
+        failed: dict[str, str] = {}
+        warnings: list[str] = []
+
+        if len(chunks) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(chunks), 4)) as pool:
+                for c_ok, c_fail in pool.map(_fetch_chunk, chunks):
+                    succeeded.update(c_ok)
+                    failed.update(c_fail)
+        elif chunks:
+            c_ok, c_fail = _fetch_chunk(chunks[0])
+            succeeded.update(c_ok)
+            failed.update(c_fail)
 
         return succeeded, failed, warnings

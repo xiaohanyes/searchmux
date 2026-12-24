@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import gzip
 import http.client
 import json as _json
@@ -251,6 +252,7 @@ class TimeBudget:
         return max(MIN_REQUEST_SECONDS, min(float(configured), self.remaining()))
 
 
+@functools.lru_cache(maxsize=1)
 def _create_ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context()
     if getattr(sys, "frozen", False):
@@ -261,6 +263,14 @@ def _create_ssl_context() -> ssl.SSLContext:
         except Exception:
             pass
     return ctx
+
+
+@functools.lru_cache(maxsize=1)
+def _direct_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=_create_ssl_context()),
+    )
 
 
 class HttpClient:
@@ -321,13 +331,13 @@ class HttpClient:
                 resp.url = full_url
             return resp
 
-        handlers: list[urllib.request.BaseHandler] = []
         if self._direct:
-            handlers.append(urllib.request.ProxyHandler({}))
+            opener = _direct_opener()
         else:
-            handlers.append(urllib.request.ProxyHandler())
-        handlers.append(urllib.request.HTTPSHandler(context=_create_ssl_context()))
-        opener = urllib.request.build_opener(*handlers)
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler(),
+                urllib.request.HTTPSHandler(context=_create_ssl_context()),
+            )
 
         url_req = urllib.request.Request(
             full_url,

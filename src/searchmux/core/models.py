@@ -191,9 +191,10 @@ class SearchItem:
     published: str | None = None
     score: float | None = None
     via: str | None = None
+    content: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "provider": self.provider,
             "title": self.title,
             "url": self.url,
@@ -202,6 +203,9 @@ class SearchItem:
             "score": self.score,
             "via": self.via,
         }
+        if self.content is not None:
+            data["content"] = self.content
+        return data
 
 
 @dataclass(slots=True)

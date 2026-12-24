@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import socket
 import time
 from typing import Any
@@ -132,21 +133,36 @@ def run_doctor(
     else:
         channels = ["direct", "proxy"] if proxy_env else ["direct"]
 
+    tasks = [(manifest, ch) for manifest in manifests for ch in channels]
     results: list[dict[str, Any]] = []
-    any_fake_ip = False
-    for manifest in manifests:
-        for ch in channels:
-            res = probe_provider(
-                manifest,
+    if len(tasks) > 1:
+        def _run_probe(pair: tuple[ProviderManifest, str]) -> dict[str, Any]:
+            m, ch = pair
+            return probe_provider(
+                m,
                 channel=ch,
                 store=store,
                 config=config,
                 client_factory=client_factory,
                 use_cache=use_cache,
             )
-            if res.get("is_fake_ip"):
-                any_fake_ip = True
-            results.append(res)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(tasks), 8)) as pool:
+            results = list(pool.map(_run_probe, tasks))
+    else:
+        for manifest, ch in tasks:
+            results.append(
+                probe_provider(
+                    manifest,
+                    channel=ch,
+                    store=store,
+                    config=config,
+                    client_factory=client_factory,
+                    use_cache=use_cache,
+                )
+            )
+
+    any_fake_ip = any(bool(res.get("is_fake_ip")) for res in results)
 
     warnings: list[str] = []
     if any_fake_ip:
