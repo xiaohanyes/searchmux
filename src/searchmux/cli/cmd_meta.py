@@ -14,19 +14,20 @@ from searchmux.core.pricing import get_quota_status, quota_unit_for_manifest
 GUIDE_TEXT = """\
 searchmux — 2-primitive search/fetch CLI (stdout=JSON, stderr=warnings)
 Exit: 0=ok  2=empty  3=failed  4=auth/balance/disabled/input  5=paid_disabled
-Default: omit -p -> auto uses provider_priority if set, else keyed-free -> keyless-free -> paid.
+Default: omit -p -> search uses provider_priority or keyed-free -> keyless-free -> paid;
+         fetch prefers the provider that surfaced the URL (affinity), then falls back.
 
 Providers (free/cost | additional strengths):
   keenable  100k/mo w/ key   keyless /public too; fast batch fetch (up to 20 URLs), prompt/schema
   exa       $10/mo free      +best EN/tech/academic, semantic/category, similar/answer (op:answer,similar)
   yuanbao   2000/mo free     +fast REST, CN/WeChat, live cards Mode=1 (search only)
   tavily    1000 cr/mo free  +JS batch fetch & PDFs, map/crawl/research (op:map,crawl,research)
-  anysearch 1000/day w/ key  20/day keyless; +20+ verticals (op:domains,sub-domains)
+  anysearch 1000/day w/ key  20/day keyless; +20+ verticals (op:domains,sub-domains; pass -o tag=<sub_domain>)
   deepseek  ¥0.005/call      +flat bulk (-n 50), rich LLM summary (needs allow_paid=true)
-  context7  1000/mo free     official code docs ONLY (excluded from auto; pin -p context7)
+  context7  1000/mo free     official code docs ONLY (excluded from auto search; pin -p context7)
 
 Commands:
-  searchmux search "q" [-p P|P1,P2] [-n 5] [--recency week] [--quality fast|deep] [-o k=v] [--free] [--raw]
+  searchmux search "q" [-p P|P1,P2] [-n 5] [--recency week] [--quality fast|deep] [-o k=v] [--fanout] [--free] [--raw]
   searchmux fetch URL [URL2...] [-p P|P1,P2] [-o k=v] [--free] [--no-cache] [--raw]
   searchmux op [--all] | searchmux op <provider>.<op> [-o k=v]
   searchmux providers | doctor --direct | usage | config show | config set-priority <p1,p2>

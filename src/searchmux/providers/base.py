@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
 import re
+import threading
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -249,8 +250,31 @@ class BaseAdapter(ABC):
 
     def __init__(self, manifest: ProviderManifest) -> None:
         self.manifest = manifest
-        self._last_raw: Any = None
-        self._last_meta: dict[str, Any] | None = None
+        self._tls = threading.local()
+
+    @property
+    def _last_raw(self) -> Any:
+        return getattr(self._tls, "last_raw", None)
+
+    @_last_raw.setter
+    def _last_raw(self, value: Any) -> None:
+        self._tls.last_raw = value
+
+    @property
+    def _last_meta(self) -> dict[str, Any] | None:
+        return getattr(self._tls, "last_meta", None)
+
+    @_last_meta.setter
+    def _last_meta(self, value: dict[str, Any] | None) -> None:
+        self._tls.last_meta = value
+
+    @property
+    def _last_actual_cost(self) -> tuple[float, str] | None:
+        return getattr(self._tls, "last_actual_cost", None)
+
+    @_last_actual_cost.setter
+    def _last_actual_cost(self, value: tuple[float, str] | None) -> None:
+        self._tls.last_actual_cost = value
 
     def pop_last_raw(self) -> Any:
         val = self._last_raw
@@ -260,6 +284,11 @@ class BaseAdapter(ABC):
     def pop_last_meta(self) -> dict[str, Any] | None:
         val = self._last_meta
         self._last_meta = None
+        return val
+
+    def pop_last_actual_cost(self) -> tuple[float, str] | None:
+        val = self._last_actual_cost
+        self._last_actual_cost = None
         return val
 
     @property

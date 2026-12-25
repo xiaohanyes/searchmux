@@ -54,6 +54,7 @@ _TRACKING_PARAMS = frozenset(
         "share_token",
         "s_cid",
         "mkt_tok",
+        "trk",
     }
 )
 

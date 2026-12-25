@@ -72,17 +72,19 @@ class StateStore:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.Lock()
+        self._last_origin_prune: float = 0.0
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS usage_ledger (
@@ -131,6 +133,15 @@ class StateStore:
                     circuit_open_until REAL NOT NULL DEFAULT 0,
                     PRIMARY KEY (provider, channel)
                 );
+
+                CREATE TABLE IF NOT EXISTS url_origins (
+                    url_norm TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (url_norm, provider)
+                );
+                CREATE INDEX IF NOT EXISTS idx_url_origins_updated_at
+                    ON url_origins(updated_at);
                 """
             )
             # Transparent migration for existing SQLite databases created before quota_units / quota_unit / meta_json existed
@@ -470,3 +481,98 @@ class StateStore:
         ts = time.time() if now is None else now
         rec = self.get_health(provider, channel)
         return bool(rec and rec.circuit_open_until > ts)
+
+    # ---- search-to-fetch URL origin hints (best-effort, multi-agent safe) ---
+    def record_url_origins(
+        self,
+        entries: list[tuple[str, str]],
+        *,
+        ttl_seconds: int = 7200,
+        now: float | None = None,
+    ) -> None:
+        """Record (url_norm, provider) pairs in one short transaction; never fail main flow on lock contention."""
+        if not entries or ttl_seconds <= 0:
+            return
+        ts = time.time() if now is None else now
+        deduped = list(dict.fromkeys((u, p) for u, p in entries if u and p))
+        if not deduped:
+            return
+        rows = [(u, p, ts) for u, p in deduped]
+        try:
+            with self._write_lock, self._connect() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO url_origins (url_norm, provider, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(url_norm, provider) DO UPDATE SET
+                        updated_at = excluded.updated_at
+                    """,
+                    rows,
+                )
+                # Throttled index-backed cleanup of expired hints (at most once per 5 min per process)
+                if ts - self._last_origin_prune >= 300.0:
+                    conn.execute("DELETE FROM url_origins WHERE updated_at < ?", (ts - ttl_seconds,))
+                    self._last_origin_prune = ts
+        except sqlite3.OperationalError:
+            # Hints are strictly best-effort; never interrupt search if another agent holds a brief write lock
+            return
+
+    def get_url_origins(
+        self,
+        url_norm: str,
+        *,
+        ttl_seconds: int = 7200,
+        now: float | None = None,
+    ) -> list[str]:
+        """Return recent providers that surfaced `url_norm`, ordered newest-first."""
+        if not url_norm or ttl_seconds <= 0:
+            return []
+        ts = time.time() if now is None else now
+        cutoff = ts - ttl_seconds
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT provider FROM url_origins
+                    WHERE url_norm = ? AND updated_at >= ?
+                    ORDER BY updated_at DESC
+                    """,
+                    (url_norm, cutoff),
+                ).fetchall()
+            return [str(r["provider"]) for r in rows]
+        except sqlite3.OperationalError:
+            return []
+
+    def get_url_origins_many(
+        self,
+        url_norms: list[str],
+        *,
+        ttl_seconds: int = 7200,
+        now: float | None = None,
+    ) -> dict[str, list[str]]:
+        """Batch lookup recent search origins for multiple normalized URLs in a single query."""
+        unique = list(dict.fromkeys(u for u in url_norms if u))
+        if not unique or ttl_seconds <= 0:
+            return {}
+        ts = time.time() if now is None else now
+        cutoff = ts - ttl_seconds
+        out: dict[str, list[str]] = {}
+        try:
+            with self._connect() as conn:
+                # Chunk IN-clause to stay well below SQLite's parameter limit
+                for i in range(0, len(unique), 200):
+                    chunk = unique[i : i + 200]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"""
+                        SELECT url_norm, provider FROM url_origins
+                        WHERE url_norm IN ({placeholders}) AND updated_at >= ?
+                        ORDER BY updated_at DESC
+                        """,
+                        (*chunk, cutoff),
+                    ).fetchall()
+                    for r in rows:
+                        out.setdefault(str(r["url_norm"]), []).append(str(r["provider"]))
+            return out
+        except sqlite3.OperationalError:
+            return {}

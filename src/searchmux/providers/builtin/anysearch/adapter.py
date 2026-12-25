@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from searchmux.core.http import HttpClientFactory
@@ -24,6 +25,21 @@ from searchmux.providers.base import (
     result_container,
     sanitize_search_url,
 )
+
+
+_TRAILING_DATE_RE = re.compile(r"\s+date:\s*[^\n]+$", re.IGNORECASE)
+
+
+def _is_redundant_content(snippet: str, raw_content: str) -> bool:
+    """Return True when AnySearch `content` merely echoes `snippet` (optionally with a trailing `date: ...`)."""
+    s_norm = " ".join(snippet.split())
+    c_norm = " ".join(raw_content.split())
+    if not s_norm or not c_norm:
+        return True
+    if c_norm == s_norm:
+        return True
+    c_stripped = _TRAILING_DATE_RE.sub("", c_norm).strip()
+    return c_stripped == s_norm
 
 
 class AnySearchAdapter(BaseAdapter):
@@ -111,6 +127,13 @@ class AnySearchAdapter(BaseAdapter):
                 provider=self.id,
             )
         for k, v in req.provider_opts.items():
+            if k == "sub_domain" and "tag" not in req.provider_opts:
+                mapped_tag = parse_opt_value(v)
+                payload["tag"] = mapped_tag
+                warnings.append(
+                    f"anysearch: mapped -o sub_domain={mapped_tag} to tag={mapped_tag} (prefer -o tag=<sub_domain>)"
+                )
+                continue
             payload[k] = parse_opt_value(v)
 
         resp = self.send(
@@ -151,7 +174,7 @@ class AnySearchAdapter(BaseAdapter):
             content_out: str | None = None
             if not snippet and raw_content:
                 snippet = raw_content
-            elif raw_content and raw_content != snippet.strip():
+            elif raw_content and not _is_redundant_content(snippet, raw_content):
                 content_out = raw_content
             score_raw = row.get("score")
             via_raw = row.get("source") or row.get("engine") or row.get("via")

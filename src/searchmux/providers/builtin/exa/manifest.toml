@@ -62,7 +62,8 @@ per_token = 0.0
 base = 0.005
 
 [pricing.ops.similar]
-base = 0.007
+# Verified upstream costDollars.total = $0.004/call
+base = 0.004
 
 [ops_help]
 answer = "Direct grounded answer with citations (-o query=\"...\")"

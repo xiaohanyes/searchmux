@@ -99,8 +99,34 @@ _TRACKING_QUERY_PARAMS = frozenset(
         "share_token",
         "s_cid",
         "mkt_tok",
+        "trk",
     }
 )
+
+
+def _reconcile_actual_cost(cost: CostInfo, actual: tuple[float, str] | None) -> CostInfo:
+    """Calibrate local CostInfo & quota_units with upstream-reported actual spend when available."""
+    if actual is None:
+        return cost
+    raw_amount, raw_currency = actual
+    if raw_currency.upper() != cost.currency.upper():
+        return cost
+    actual_amount = round(max(0.0, float(raw_amount)), 6)
+    new_quota_units = (
+        actual_amount
+        if cost.quota_unit and cost.quota_unit.upper() == raw_currency.upper()
+        else cost.quota_units
+    )
+    new_amount = actual_amount if cost.amount > 0.0 else cost.amount
+    new_estimated = False if cost.amount > 0.0 else cost.estimated
+    return CostInfo(
+        amount=new_amount,
+        currency=cost.currency,
+        estimated=new_estimated,
+        catalog_amount=actual_amount,
+        quota_units=new_quota_units,
+        quota_unit=cost.quota_unit,
+    )
 
 
 def _normalize_url(url: str) -> str:
@@ -464,6 +490,31 @@ class SearchRouter:
             )
         return head + tail
 
+    def _promote_origin_adapters(
+        self,
+        adapters: list[BaseAdapter],
+        origin_providers: list[str],
+        *,
+        capability: str = "fetch",
+    ) -> list[BaseAdapter]:
+        """Promote recent search-origin providers ahead of the default chain (with seamless fallback)."""
+        if not origin_providers:
+            return adapters
+        promoted: list[BaseAdapter] = []
+        seen: set[str] = set()
+        for pid in origin_providers:
+            if not pid or pid in seen or pid in self.config.disabled_providers:
+                continue
+            adapter = self.registry.get(pid)
+            if adapter is None or not adapter.manifest.supports(capability):
+                continue
+            seen.add(pid)
+            promoted.append(adapter)
+        if not promoted:
+            return adapters
+        rest = [a for a in adapters if a.id not in seen]
+        return promoted + rest
+
     # ---- search -------------------------------------------------------
     def search(self, req: SearchRequest) -> SearchResponse:
         if not req.query or not req.query.strip():
@@ -589,6 +640,7 @@ class SearchRouter:
                 )
                 call_ms = int((time.monotonic() - call_start) * 1000)
                 warnings.extend(call_warnings)
+                cost = _reconcile_actual_cost(cost, adapter.pop_last_actual_cost())
                 self.store.record_call_outcome(
                     provider=pid,
                     channel=channel,
@@ -632,6 +684,9 @@ class SearchRouter:
                         first_empty = resp
                     continue
 
+                self.store.record_url_origins(
+                    [(_normalize_url(it.url), pid) for it in items if it.url]
+                )
                 attempts.append(AttemptRecord(provider=pid, outcome="ok", mode=mode, latency_ms=call_ms))
                 return SearchResponse(
                     ok=True,
@@ -808,11 +863,12 @@ class SearchRouter:
             try:
                 rows, w = adapter.search(req, mode=mode, timeout=timeout, client_factory=self.client_factory)
                 meta = adapter.pop_last_meta()
+                actual_cost = adapter.pop_last_actual_cost()
                 return {
                     "ok": True,
                     "adapter": adapter,
                     "mode": mode,
-                    "cost": cost,
+                    "cost": _reconcile_actual_cost(cost, actual_cost),
                     "rows": rows,
                     "meta": meta,
                     "warnings": w,
@@ -840,6 +896,7 @@ class SearchRouter:
         cost_entries: list[tuple[float, str]] = []
         currencies: set[str] = set()
         provider_metas: dict[str, dict[str, Any]] = {}
+        origin_entries: list[tuple[str, str]] = []
 
         for provider_idx, res in enumerate(outcomes):
             adapter: BaseAdapter = res["adapter"]
@@ -861,6 +918,7 @@ class SearchRouter:
                     latency_ms=latency_ms,
                     cost_amount=cost.amount,
                     cost_currency=cost.currency,
+                    estimated=cost.estimated,
                     quota_units=cost.quota_units,
                     quota_unit=cost.quota_unit,
                     target=req.query,
@@ -884,6 +942,7 @@ class SearchRouter:
                     if key in seen_in_provider:
                         continue
                     seen_in_provider.add(key)
+                    origin_entries.append((key, pid))
                     contrib = 1.0 / (rrf_k + rank + 1)
                     if key not in url_entries:
                         url_entries[key] = {
@@ -944,6 +1003,9 @@ class SearchRouter:
                 exit_code=ExitCode.ALL_FAILED,
             )
 
+        if origin_entries:
+            self.store.record_url_origins(origin_entries)
+
         ranked_entries = sorted(
             url_entries.values(),
             key=lambda e: (-e["rrf"], e["best_rank"], e["provider_idx"]),
@@ -990,7 +1052,12 @@ class SearchRouter:
         )
 
     # ---- fetch --------------------------------------------------------
-    def fetch(self, req: FetchRequest) -> FetchResponse:
+    def fetch(
+        self,
+        req: FetchRequest,
+        *,
+        _exclude_providers: frozenset[str] | None = None,
+    ) -> FetchResponse:
         if not req.url or not req.url.strip():
             raise InputError("URL must not be empty")
         url = req.url.strip()
@@ -1011,6 +1078,25 @@ class SearchRouter:
                 prefer_free=req.prefer_free,
                 pages=1,
             )
+            origins = self.store.get_url_origins(_normalize_url(url))
+            adapters = self._promote_origin_adapters(adapters, origins, capability="fetch")
+        if _exclude_providers:
+            adapters = [a for a in adapters if a.id not in _exclude_providers]
+            if not adapters:
+                return FetchResponse(
+                    ok=False,
+                    provider=None,
+                    mode=None,
+                    latency_ms=0,
+                    cost=CostInfo(0.0, "USD", True),
+                    attempts=[
+                        AttemptRecord(provider=p, outcome="error:batch_failed")
+                        for p in sorted(_exclude_providers)
+                    ],
+                    warnings=warnings,
+                    error="All fetch providers failed for URL",
+                    exit_code=ExitCode.ALL_FAILED,
+                )
 
         # Check URL+options-scoped fetch cache first unless --no-cache or --raw
         cache_key = _fetch_cache_key(url, req.provider_opts)
@@ -1130,6 +1216,7 @@ class SearchRouter:
                 )
                 call_ms = int((time.monotonic() - call_start) * 1000)
                 warnings.extend(call_warnings)
+                cost = _reconcile_actual_cost(cost, adapter.pop_last_actual_cost())
 
                 # Post-fetch reported-URL check against private redirects
                 if raw_item.url and raw_item.url != url and not req.allow_private:
@@ -1302,9 +1389,9 @@ class SearchRouter:
         responses: dict[str, FetchResponse] = {}
         pending: list[str] = []
 
-        # 1. Serve cached URLs first (unless --no-cache)
+        # 1. Serve cached URLs first (unless --no-cache or --raw)
         for u in cleaned_urls:
-            if not template.no_cache:
+            if not template.no_cache and not template.raw:
                 c_key = _fetch_cache_key(u, template.provider_opts)
                 cached = self.store.get_cached_fetch(u, cache_key=c_key)
                 if cached is not None and (not template.use or cached.provider == template.use.strip().lower()):
@@ -1329,19 +1416,320 @@ class SearchRouter:
             pending.append(u)
 
         # 2. Try native single-request batching across eligible healthy providers in priority order
+        #    (Skip native batching when --raw is requested so single-URL path returns full cleaned raw JSON.)
         warnings: list[str] = list(chain_warnings)
         budget_timer = TimeBudget(self.config.chain_deadline_seconds)
-        if len(pending) > 1:
-            if is_auto:
-                adapters = self._order_auto_adapters(
-                    adapters,
-                    capability="fetch",
-                    operation="fetch",
-                    no_key=template.no_key,
-                    prefer_free=template.prefer_free,
-                    pages=len(pending),
+        failed_providers: dict[str, set[str]] = {}
+        channel = "direct" if template.direct else "proxy"
+        origins_by_norm: dict[str, list[str]] = {}
+        if is_auto and pending:
+            adapters = self._order_auto_adapters(
+                adapters,
+                capability="fetch",
+                operation="fetch",
+                no_key=template.no_key,
+                prefer_free=template.prefer_free,
+                pages=len(pending),
+            )
+            origins_by_norm = self.store.get_url_origins_many([_normalize_url(u) for u in pending])
+
+        def _try_batch_on(
+            candidate: BaseAdapter,
+            target_urls: list[str],
+        ) -> tuple[list[str], tuple[dict[str, Any], ExitCode] | None]:
+            """Execute native batch fetch on `candidate` for `target_urls`, returning (remaining, abort_result)."""
+            if not target_urls or budget_timer.expired():
+                return target_urls, None
+            candidate_allow_paid = self._allow_paid_for(
+                candidate.id,
+                prefer_free=template.prefer_free,
+                no_key=template.no_key,
+            )
+            if not is_pin and self.store.is_circuit_open(candidate.id, channel):
+                return target_urls, None
+            mode, _skip_reason, batch_cost = self._resolve_mode_and_cost(
+                candidate,
+                operation="fetch",
+                no_key=template.no_key,
+                prefer_free=template.prefer_free,
+                allow_paid=candidate_allow_paid,
+                is_auto=is_auto,
+                pages=len(target_urls),
+            )
+            if mode is None:
+                return target_urls, None
+            try:
+                check_paid_allowed(
+                    batch_cost,
+                    provider=candidate.id,
+                    allow_paid=candidate_allow_paid,
+                    free_only=template.prefer_free,
                 )
-            channel = "direct" if template.direct else "proxy"
+            except PaidNotAllowedError as exc:
+                if is_pin:
+                    return (
+                        target_urls,
+                        (
+                            {
+                                "ok": False,
+                                "batch": True,
+                                "count": len(cleaned_urls),
+                                "succeeded": len(responses),
+                                "failed": len(pending),
+                                "error": str(exc),
+                                "cost": batch_cost.to_dict(),
+                                "items": [responses[u].to_dict() for u in cleaned_urls if u in responses],
+                            },
+                            ExitCode.PAID_DISABLED,
+                        ),
+                    )
+                return target_urls, None
+
+            call_start = time.monotonic()
+            raw_req = FetchRequest(
+                url=target_urls[0],
+                provider_opts=dict(template.provider_opts),
+                use=candidate.id,
+                no_key=template.no_key,
+                prefer_free=template.prefer_free,
+                direct=template.direct,
+                no_cache=template.no_cache,
+                allow_private=template.allow_private,
+                raw=template.raw,
+            )
+            try:
+                ok_map, err_map, b_warnings = candidate.fetch_batch(
+                    target_urls,
+                    raw_req,
+                    mode=mode,
+                    timeout=budget_timer.bounded_timeout(candidate.manifest.timeouts.fetch),
+                    client_factory=self.client_factory,
+                )
+                call_ms = int((time.monotonic() - call_start) * 1000)
+                warnings.extend(b_warnings)
+                batch_cost = _reconcile_actual_cost(batch_cost, candidate.pop_last_actual_cost())
+                if ok_map:
+                    self.store.record_call_outcome(
+                        provider=candidate.id,
+                        channel=channel,
+                        ok=True,
+                        threshold=self.config.circuit_breaker_threshold,
+                        open_seconds=self.config.circuit_breaker_seconds,
+                    )
+                billed_amount = batch_cost.amount if ok_map else 0.0
+                per_url_cost = round(batch_cost.amount / max(1, len(target_urls)), 6)
+                self.store.record_usage(
+                    provider=candidate.id,
+                    op="fetch_batch",
+                    mode=mode,
+                    ok=bool(ok_map),
+                    latency_ms=call_ms,
+                    cost_amount=billed_amount,
+                    cost_currency=batch_cost.currency,
+                    estimated=batch_cost.estimated,
+                    quota_units=batch_cost.quota_units if ok_map else 0.0,
+                    quota_unit=batch_cost.quota_unit,
+                    target=f"batch:{len(target_urls)}",
+                )
+                remaining_after_batch: list[str] = []
+                for u in target_urls:
+                    if u in ok_map:
+                        raw_item = ok_map[u]
+                        # Post-fetch SSRF redirect recheck (identical to single fetch)
+                        if raw_item.url and raw_item.url != u and not template.allow_private:
+                            try:
+                                check_fetch_url(
+                                    raw_item.url,
+                                    allow_private=False,
+                                    dns_timeout=self.config.dns_timeout_seconds,
+                                )
+                            except InputError as exc:
+                                msg = f"{candidate.id}: redirected to disallowed host ({exc})"
+                                responses[u] = FetchResponse(
+                                    ok=False,
+                                    provider=candidate.id,
+                                    mode=mode,
+                                    latency_ms=call_ms,
+                                    cost=CostInfo(per_url_cost, batch_cost.currency, batch_cost.estimated),
+                                    attempts=[
+                                        AttemptRecord(
+                                            provider=candidate.id,
+                                            outcome=f"error:{ErrorKind.POLICY_REJECTED.value}",
+                                            mode=mode,
+                                            error=msg,
+                                        )
+                                    ],
+                                    error=msg,
+                                    exit_code=ExitCode.ALL_FAILED,
+                                )
+                                continue
+                        if not template.raw:
+                            challenge = detect_antibot_challenge(
+                                raw_item.title,
+                                raw_item.content,
+                                raw_item.url or u,
+                            )
+                            if challenge:
+                                msg = f"{candidate.id} fetch: {challenge}"
+                                if is_pin:
+                                    responses[u] = FetchResponse(
+                                        ok=False,
+                                        provider=candidate.id,
+                                        mode=mode,
+                                        latency_ms=call_ms,
+                                        cost=CostInfo(per_url_cost, batch_cost.currency, batch_cost.estimated),
+                                        attempts=[
+                                            AttemptRecord(
+                                                provider=candidate.id,
+                                                outcome=f"error:{ErrorKind.POLICY_REJECTED.value}",
+                                                mode=mode,
+                                                error=msg,
+                                            )
+                                        ],
+                                        error=msg,
+                                        exit_code=ExitCode.ALL_FAILED,
+                                    )
+                                else:
+                                    warnings.append(f"{msg}; trying next provider for {u}")
+                                    failed_providers.setdefault(u, set()).add(candidate.id)
+                                    remaining_after_batch.append(u)
+                                continue
+                        self.store.put_cached_fetch(
+                            url=u,
+                            provider=candidate.id,
+                            title=raw_item.title,
+                            content=raw_item.content,
+                            original_length=len(raw_item.content),
+                            ttl_seconds=self.config.fetch_cache_ttl_seconds,
+                            cache_key=_fetch_cache_key(u, template.provider_opts),
+                            meta=raw_item.meta,
+                        )
+                        responses[u] = FetchResponse(
+                            ok=True,
+                            provider=candidate.id,
+                            mode=mode,
+                            latency_ms=call_ms,
+                            cached=False,
+                            cost=CostInfo(per_url_cost, batch_cost.currency, batch_cost.estimated),
+                            attempts=[AttemptRecord(provider=candidate.id, outcome="ok:batch", mode=mode, latency_ms=call_ms)],
+                            result=raw_item,
+                            exit_code=ExitCode.OK,
+                        )
+                    elif is_pin:
+                        responses[u] = FetchResponse(
+                            ok=False,
+                            provider=candidate.id,
+                            mode=mode,
+                            latency_ms=call_ms,
+                            cost=CostInfo(0.0, batch_cost.currency, True),
+                            attempts=[AttemptRecord(provider=candidate.id, outcome="error:upstream_error", mode=mode, error=err_map.get(u, "failed"))],
+                            error=err_map.get(u, "extraction failed"),
+                            exit_code=ExitCode.ALL_FAILED,
+                        )
+                    else:
+                        failed_providers.setdefault(u, set()).add(candidate.id)
+                        remaining_after_batch.append(u)
+                return remaining_after_batch, None
+            except ProviderError as exc:
+                call_ms = int((time.monotonic() - call_start) * 1000)
+                self.store.record_usage(
+                    provider=candidate.id,
+                    op="fetch_batch",
+                    mode=mode,
+                    ok=False,
+                    latency_ms=call_ms,
+                    cost_amount=0.0,
+                    cost_currency=batch_cost.currency,
+                    quota_units=0.0,
+                    quota_unit=batch_cost.quota_unit,
+                    target=f"batch:{len(target_urls)}",
+                )
+                if exc.fallback_eligible:
+                    self.store.record_call_outcome(
+                        provider=candidate.id,
+                        channel=channel,
+                        ok=False,
+                        threshold=self.config.circuit_breaker_threshold,
+                        open_seconds=self.config.circuit_breaker_seconds,
+                    )
+                for u in target_urls:
+                    failed_providers.setdefault(u, set()).add(candidate.id)
+                if not exc.fallback_eligible or is_pin:
+                    if is_auto and exc.kind in (ErrorKind.AUTH_ERROR, ErrorKind.BALANCE_ERROR):
+                        warnings.append(f"{candidate.id}: {exc.kind.value} ({exc.message}); falling back in auto batch fetch")
+                        return target_urls, None
+                    code = ExitCode.AUTH_OR_BALANCE if not exc.fallback_eligible else ExitCode.ALL_FAILED
+                    return (
+                        target_urls,
+                        (
+                            {
+                                "ok": False,
+                                "batch": True,
+                                "count": len(cleaned_urls),
+                                "succeeded": len(responses),
+                                "failed": len(pending),
+                                "error": exc.message,
+                                "items": [responses[u].to_dict() for u in cleaned_urls if u in responses],
+                            },
+                            code,
+                        ),
+                    )
+                warnings.append(f"{candidate.id}: batch fetch failed ({exc.message}); trying next provider")
+                return target_urls, None
+
+        single_affinity_pending: list[str] = []
+        if len(pending) > 1 and not template.raw:
+            # 2a. Search-to-Fetch Affinity in auto mode: batch URLs grouped by their search origin first
+            if is_auto and origins_by_norm:
+                top_default_id = adapters[0].id if adapters else None
+                origin_groups: dict[str, list[str]] = {}
+                remaining_for_default_batch: list[str] = []
+                for u in pending:
+                    u_origins = origins_by_norm.get(_normalize_url(u), [])
+                    primary_origin: BaseAdapter | None = None
+                    for pid in u_origins:
+                        if pid in self.config.disabled_providers:
+                            continue
+                        a = self.registry.get(pid)
+                        if a is None or not a.manifest.supports("fetch"):
+                            continue
+                        if self.store.is_circuit_open(pid, channel):
+                            continue
+                        p_allow_paid = self._allow_paid_for(
+                            pid,
+                            prefer_free=template.prefer_free,
+                            no_key=template.no_key,
+                        )
+                        p_mode, _p_skip, p_cost = self._resolve_mode_and_cost(
+                            a,
+                            operation="fetch",
+                            no_key=template.no_key,
+                            prefer_free=template.prefer_free,
+                            allow_paid=p_allow_paid,
+                            is_auto=True,
+                            pages=1,
+                        )
+                        if p_mode is not None and (p_cost.amount <= 0.0 or (p_allow_paid and not template.prefer_free)):
+                            primary_origin = a
+                            break
+                    if primary_origin is not None and primary_origin.id != top_default_id:
+                        origin_groups.setdefault(primary_origin.id, []).append(u)
+                    else:
+                        remaining_for_default_batch.append(u)
+
+                for origin_pid, grp_urls in origin_groups.items():
+                    origin_adapter = self.registry.get(origin_pid)
+                    if origin_adapter is not None and origin_adapter.supports_batch_fetch() and len(grp_urls) > 1:
+                        leftover, abort_res = _try_batch_on(origin_adapter, grp_urls)
+                        if abort_res is not None:
+                            return abort_res
+                        remaining_for_default_batch.extend(leftover)
+                    else:
+                        # Non-batch origin (e.g. context7/anysearch) or singleton origin -> handle concurrently in Step 3
+                        single_affinity_pending.extend(grp_urls)
+                pending = remaining_for_default_batch
+
+            # 2b. Standard batch loop across ordered providers
             for candidate in adapters:
                 if len(pending) <= 1 or budget_timer.expired():
                     break
@@ -1372,240 +1760,37 @@ class SearchRouter:
                         break
                     continue
 
-                if not is_pin and self.store.is_circuit_open(candidate.id, channel):
+                eligible_urls = [u for u in pending if candidate.id not in failed_providers.get(u, ())]
+                skipped_urls = [u for u in pending if candidate.id in failed_providers.get(u, ())]
+                if len(eligible_urls) <= 1 and not is_pin:
                     continue
-                mode, _skip_reason, batch_cost = self._resolve_mode_and_cost(
-                    candidate,
-                    operation="fetch",
-                    no_key=template.no_key,
-                    prefer_free=template.prefer_free,
-                    allow_paid=candidate_allow_paid,
-                    is_auto=is_auto,
-                    pages=len(pending),
-                )
-                if mode is None:
-                    if is_pin:
-                        break
-                    continue
-                try:
-                    check_paid_allowed(
-                        batch_cost,
-                        provider=candidate.id,
-                        allow_paid=candidate_allow_paid,
-                        free_only=template.prefer_free,
-                    )
-                except PaidNotAllowedError as exc:
-                    if is_pin:
-                        return (
-                            {
-                                "ok": False,
-                                "batch": True,
-                                "count": len(cleaned_urls),
-                                "succeeded": len(responses),
-                                "failed": len(pending),
-                                "error": str(exc),
-                                "cost": batch_cost.to_dict(),
-                                "items": [responses[u].to_dict() for u in cleaned_urls if u in responses],
-                            },
-                            ExitCode.PAID_DISABLED,
-                        )
-                    continue
+                leftover, abort_res = _try_batch_on(candidate, eligible_urls)
+                if abort_res is not None:
+                    return abort_res
+                pending = leftover + skipped_urls
+                if is_pin:
+                    break
 
-                call_start = time.monotonic()
-                raw_req = FetchRequest(
-                    url=pending[0],
-                    provider_opts=dict(template.provider_opts),
-                    use=candidate.id,
-                    no_key=template.no_key,
-                    prefer_free=template.prefer_free,
-                    direct=template.direct,
-                    no_cache=template.no_cache,
-                    allow_private=template.allow_private,
-                )
-                try:
-                    ok_map, err_map, b_warnings = candidate.fetch_batch(
-                        pending,
-                        raw_req,
-                        mode=mode,
-                        timeout=budget_timer.bounded_timeout(candidate.manifest.timeouts.fetch),
-                        client_factory=self.client_factory,
-                    )
-                    call_ms = int((time.monotonic() - call_start) * 1000)
-                    warnings.extend(b_warnings)
-                    if ok_map:
-                        self.store.record_call_outcome(
-                            provider=candidate.id,
-                            channel=channel,
-                            ok=True,
-                            threshold=self.config.circuit_breaker_threshold,
-                            open_seconds=self.config.circuit_breaker_seconds,
-                        )
-                    billed_amount = batch_cost.amount if ok_map else 0.0
-                    per_url_cost = round(batch_cost.amount / max(1, len(pending)), 6)
-                    self.store.record_usage(
-                        provider=candidate.id,
-                        op="fetch_batch",
-                        mode=mode,
-                        ok=bool(ok_map),
-                        latency_ms=call_ms,
-                        cost_amount=billed_amount,
-                        cost_currency=batch_cost.currency,
-                        quota_units=batch_cost.quota_units if ok_map else 0.0,
-                        quota_unit=batch_cost.quota_unit,
-                        target=f"batch:{len(pending)}",
-                    )
-                    remaining_after_batch: list[str] = []
-                    for u in pending:
-                        if u in ok_map:
-                            raw_item = ok_map[u]
-                            # Post-fetch SSRF redirect recheck (identical to single fetch)
-                            if raw_item.url and raw_item.url != u and not template.allow_private:
-                                try:
-                                    check_fetch_url(
-                                        raw_item.url,
-                                        allow_private=False,
-                                        dns_timeout=self.config.dns_timeout_seconds,
-                                    )
-                                except InputError as exc:
-                                    msg = f"{candidate.id}: redirected to disallowed host ({exc})"
-                                    responses[u] = FetchResponse(
-                                        ok=False,
-                                        provider=candidate.id,
-                                        mode=mode,
-                                        latency_ms=call_ms,
-                                        cost=CostInfo(per_url_cost, batch_cost.currency, True),
-                                        attempts=[
-                                            AttemptRecord(
-                                                provider=candidate.id,
-                                                outcome=f"error:{ErrorKind.POLICY_REJECTED.value}",
-                                                mode=mode,
-                                                error=msg,
-                                            )
-                                        ],
-                                        error=msg,
-                                        exit_code=ExitCode.ALL_FAILED,
-                                    )
-                                    continue
-                            if not template.raw:
-                                challenge = detect_antibot_challenge(
-                                    raw_item.title,
-                                    raw_item.content,
-                                    raw_item.url or u,
-                                )
-                                if challenge:
-                                    msg = f"{candidate.id} fetch: {challenge}"
-                                    if is_pin:
-                                        responses[u] = FetchResponse(
-                                            ok=False,
-                                            provider=candidate.id,
-                                            mode=mode,
-                                            latency_ms=call_ms,
-                                            cost=CostInfo(per_url_cost, batch_cost.currency, True),
-                                            attempts=[
-                                                AttemptRecord(
-                                                    provider=candidate.id,
-                                                    outcome=f"error:{ErrorKind.POLICY_REJECTED.value}",
-                                                    mode=mode,
-                                                    error=msg,
-                                                )
-                                            ],
-                                            error=msg,
-                                            exit_code=ExitCode.ALL_FAILED,
-                                        )
-                                    else:
-                                        warnings.append(f"{msg}; trying next provider for {u}")
-                                        remaining_after_batch.append(u)
-                                    continue
-                            self.store.put_cached_fetch(
-                                url=u,
-                                provider=candidate.id,
-                                title=raw_item.title,
-                                content=raw_item.content,
-                                original_length=len(raw_item.content),
-                                ttl_seconds=self.config.fetch_cache_ttl_seconds,
-                                cache_key=_fetch_cache_key(u, template.provider_opts),
-                                meta=raw_item.meta,
-                            )
-                            responses[u] = FetchResponse(
-                                ok=True,
-                                provider=candidate.id,
-                                mode=mode,
-                                latency_ms=call_ms,
-                                cached=False,
-                                cost=CostInfo(per_url_cost, batch_cost.currency, True),
-                                attempts=[AttemptRecord(provider=candidate.id, outcome="ok:batch", mode=mode, latency_ms=call_ms)],
-                                result=raw_item,
-                                exit_code=ExitCode.OK,
-                            )
-                        elif is_pin:
-                            responses[u] = FetchResponse(
-                                ok=False,
-                                provider=candidate.id,
-                                mode=mode,
-                                latency_ms=call_ms,
-                                cost=CostInfo(0.0, batch_cost.currency, True),
-                                attempts=[AttemptRecord(provider=candidate.id, outcome="error:upstream_error", mode=mode, error=err_map.get(u, "failed"))],
-                                error=err_map.get(u, "extraction failed"),
-                                exit_code=ExitCode.ALL_FAILED,
-                            )
-                        else:
-                            remaining_after_batch.append(u)
-                    pending = remaining_after_batch
-                except ProviderError as exc:
-                    call_ms = int((time.monotonic() - call_start) * 1000)
-                    self.store.record_usage(
-                        provider=candidate.id,
-                        op="fetch_batch",
-                        mode=mode,
-                        ok=False,
-                        latency_ms=call_ms,
-                        cost_amount=0.0,
-                        cost_currency=batch_cost.currency,
-                        quota_units=0.0,
-                        quota_unit=batch_cost.quota_unit,
-                        target=f"batch:{len(pending)}",
-                    )
-                    if exc.fallback_eligible:
-                        self.store.record_call_outcome(
-                            provider=candidate.id,
-                            channel=channel,
-                            ok=False,
-                            threshold=self.config.circuit_breaker_threshold,
-                            open_seconds=self.config.circuit_breaker_seconds,
-                        )
-                    if not exc.fallback_eligible or is_pin:
-                        if is_auto and exc.kind in (ErrorKind.AUTH_ERROR, ErrorKind.BALANCE_ERROR):
-                            warnings.append(f"{candidate.id}: {exc.kind.value} ({exc.message}); falling back in auto batch fetch")
-                            continue
-                        code = ExitCode.AUTH_OR_BALANCE if not exc.fallback_eligible else ExitCode.ALL_FAILED
-                        return (
-                            {
-                                "ok": False,
-                                "batch": True,
-                                "count": len(cleaned_urls),
-                                "succeeded": len(responses),
-                                "failed": len(pending),
-                                "error": exc.message,
-                                "items": [responses[u].to_dict() for u in cleaned_urls if u in responses],
-                            },
-                            code,
-                        )
-                    warnings.append(f"{candidate.id}: batch fetch failed ({exc.message}); trying next provider")
+        if single_affinity_pending:
+            pending = pending + single_affinity_pending
 
-        # 3. Fetch remaining URLs concurrently (single-URL fallback or non-batch providers)
+        # 3. Fetch remaining URLs concurrently (single-URL fallback, --raw, or non-batch providers)
         def _fetch_one_pending(u: str) -> tuple[str, FetchResponse]:
+            failed_set = failed_providers.get(u)
             sub_req = FetchRequest(
                 url=u,
                 provider_opts=dict(template.provider_opts),
                 use=template.use,
-                chain=template.chain,
+                chain=list(template.chain) if template.chain else None,
                 no_key=template.no_key,
                 prefer_free=template.prefer_free,
                 direct=template.direct,
                 no_cache=template.no_cache,
                 allow_private=template.allow_private,
+                raw=template.raw,
             )
-            return u, self.fetch(sub_req)
+            excluded = frozenset(failed_set) if (failed_set and not template.use) else None
+            return u, self.fetch(sub_req, _exclude_providers=excluded)
 
         if len(pending) > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(pending), 6)) as pool:
@@ -1723,6 +1908,7 @@ class SearchRouter:
                 client_factory=self.client_factory,
             )
             ms = int((time.monotonic() - started) * 1000)
+            cost = _reconcile_actual_cost(cost, adapter.pop_last_actual_cost())
             self.store.record_usage(
                 provider=pid,
                 op=f"op:{op_name}",
@@ -1731,6 +1917,7 @@ class SearchRouter:
                 latency_ms=ms,
                 cost_amount=cost.amount,
                 cost_currency=cost.currency,
+                estimated=cost.estimated,
                 quota_units=cost.quota_units,
                 quota_unit=cost.quota_unit,
                 target=req.url or op_name,

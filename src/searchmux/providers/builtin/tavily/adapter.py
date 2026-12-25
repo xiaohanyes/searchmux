@@ -34,6 +34,13 @@ _QUALITY_TO_DEPTH = {
 _VALID_RECENCY = frozenset({"day", "week", "month", "year"})
 
 
+def _clean_tavily_text(text: str) -> str:
+    """Strip harmless extractor artifacts (zero-width spaces, HTML end markers) without truncating content."""
+    if not text:
+        return ""
+    return text.replace("\u200b", "").replace("<!--THE END-->", "").strip()
+
+
 class TavilyAdapter(BaseAdapter):
     """Official Tavily Search, Extract, and Map API."""
 
@@ -110,13 +117,17 @@ class TavilyAdapter(BaseAdapter):
             score_raw = row.get("score")
             published = row.get("published_date") or row.get("published")
             raw_content = row.get("raw_content")
-            content_out = str(raw_content) if isinstance(raw_content, str) and raw_content.strip() else None
+            content_out = (
+                _clean_tavily_text(raw_content)
+                if isinstance(raw_content, str) and raw_content.strip()
+                else None
+            )
             items.append(
                 SearchItem(
                     provider=self.id,
                     title=str(row.get("title") or ""),
                     url=url,
-                    snippet=str(row.get("content") or row.get("snippet") or ""),
+                    snippet=_clean_tavily_text(str(row.get("content") or row.get("snippet") or "")),
                     published=normalize_published_date(published),
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=None,

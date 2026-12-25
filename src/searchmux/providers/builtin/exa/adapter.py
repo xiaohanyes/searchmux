@@ -41,6 +41,17 @@ _RECENCY_DAYS = {
 class ExaAdapter(BaseAdapter):
     """Official Exa Search, Contents, and Answer API."""
 
+    def _capture_actual_cost(self, data: Any) -> None:
+        if not isinstance(data, dict):
+            return
+        cd = data.get("costDollars")
+        if isinstance(cd, dict):
+            total = cd.get("total")
+            if isinstance(total, (int, float)) and total >= 0:
+                self._last_actual_cost = (round(float(total), 6), "USD")
+        elif isinstance(cd, (int, float)) and cd >= 0:
+            self._last_actual_cost = (round(float(cd), 6), "USD")
+
     def search(
         self,
         req: SearchRequest,
@@ -95,6 +106,7 @@ class ExaAdapter(BaseAdapter):
             json_body=payload,
         )
         data = parse_json_response(resp, provider=self.id)
+        self._capture_actual_cost(data)
         rows_raw = result_container(data, "results", provider=self.id)
         if req.raw:
             raw_obj = dict(data) if isinstance(data, dict) else {"results": rows_raw[:limit]}
@@ -211,6 +223,7 @@ class ExaAdapter(BaseAdapter):
             json_body=payload,
         )
         data = parse_json_response(resp, provider=self.id)
+        self._capture_actual_cost(data)
         rows = result_container(data, "results", provider=self.id)
         if not rows:
             statuses = data.get("statuses") or []
@@ -236,7 +249,7 @@ class ExaAdapter(BaseAdapter):
         max_chunk = 25
         chunks = [urls[i : i + max_chunk] for i in range(0, len(urls), max_chunk)]
 
-        def _fetch_chunk(chunk: list[str]) -> tuple[dict[str, FetchItem], dict[str, str]]:
+        def _fetch_chunk(chunk: list[str]) -> tuple[dict[str, FetchItem], dict[str, str], float | None]:
             payload: dict[str, Any] = {
                 "urls": list(chunk),
                 "text": True,
@@ -254,6 +267,13 @@ class ExaAdapter(BaseAdapter):
                 json_body=payload,
             )
             data = parse_json_response(resp, provider=self.id)
+            chunk_cost: float | None = None
+            if isinstance(data, dict):
+                cd = data.get("costDollars")
+                if isinstance(cd, dict) and isinstance(cd.get("total"), (int, float)):
+                    chunk_cost = float(cd["total"])
+                elif isinstance(cd, (int, float)):
+                    chunk_cost = float(cd)
             rows = result_container(data, "results", provider=self.id)
             chunk_ok: dict[str, FetchItem] = {}
             chunk_fail: dict[str, str] = {}
@@ -275,19 +295,29 @@ class ExaAdapter(BaseAdapter):
             for u in chunk:
                 if u not in chunk_ok and u not in chunk_fail:
                     chunk_fail[u] = "no content returned"
-            return chunk_ok, chunk_fail
+            return chunk_ok, chunk_fail, chunk_cost
 
         succeeded: dict[str, FetchItem] = {}
         failed: dict[str, str] = {}
+        total_actual = 0.0
+        saw_actual = False
         if len(chunks) > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(chunks), 4)) as pool:
-                for c_ok, c_fail in pool.map(_fetch_chunk, chunks):
+                for c_ok, c_fail, c_cost in pool.map(_fetch_chunk, chunks):
                     succeeded.update(c_ok)
                     failed.update(c_fail)
+                    if c_cost is not None:
+                        total_actual += c_cost
+                        saw_actual = True
         elif chunks:
-            c_ok, c_fail = _fetch_chunk(chunks[0])
+            c_ok, c_fail, c_cost = _fetch_chunk(chunks[0])
             succeeded.update(c_ok)
             failed.update(c_fail)
+            if c_cost is not None:
+                total_actual += c_cost
+                saw_actual = True
+        if saw_actual:
+            self._last_actual_cost = (round(total_actual, 6), "USD")
         return succeeded, failed, []
 
     def execute_op(
@@ -316,7 +346,9 @@ class ExaAdapter(BaseAdapter):
                 direct=req.direct,
                 json_body=payload,
             )
-            return parse_json_response(resp, provider=self.id), []
+            parsed_resp = parse_json_response(resp, provider=self.id)
+            self._capture_actual_cost(parsed_resp)
+            return parsed_resp, []
 
         if req.op == "similar":
             target_url = req.url or str(req.params.get("url") or "").strip()
@@ -337,6 +369,8 @@ class ExaAdapter(BaseAdapter):
                 direct=req.direct,
                 json_body=payload,
             )
-            return parse_json_response(resp, provider=self.id), []
+            parsed_resp = parse_json_response(resp, provider=self.id)
+            self._capture_actual_cost(parsed_resp)
+            return parsed_resp, []
 
         return super().execute_op(req, mode=mode, timeout=timeout, client_factory=client_factory)
