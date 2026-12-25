@@ -69,10 +69,18 @@ def _domain_matches(url: str, expected_domains: list[str]) -> bool:
 def _evaluate_search_payload(case: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
     results = data.get("results") or []
     top5 = results[:5]
+    top3 = results[:3]
     expected_domains = case.get("expected_domains") or []
     expected_keywords = [k.lower() for k in (case.get("expected_keywords") or [])]
 
     domain_hit = any(_domain_matches(str(r.get("url") or ""), expected_domains) for r in top5)
+    official_domain_hit_at_3 = any(_domain_matches(str(r.get("url") or ""), expected_domains) for r in top3)
+    hosts = {
+        (urlsplit(str(r.get("url") or "")).hostname or "").lower().removeprefix("www.")
+        for r in top5
+        if str(r.get("url") or "").strip()
+    }
+    snippet_lens = [len(str(r.get("snippet") or "")) for r in top5]
     keyword_hit = False
     citation_ok = False
     date_present = False
@@ -91,6 +99,9 @@ def _evaluate_search_payload(case: dict[str, Any], data: dict[str, Any]) -> dict
     return {
         "hit_at_5": bool(domain_hit or keyword_hit),
         "domain_hit": domain_hit,
+        "official_domain_hit_at_3": official_domain_hit_at_3,
+        "unique_domains_at_5": len(hosts),
+        "avg_snippet_chars": round(sum(snippet_lens) / len(snippet_lens), 1) if snippet_lens else 0.0,
         "keyword_hit": keyword_hit,
         "citation_ok": citation_ok,
         "date_present": date_present,
@@ -127,13 +138,15 @@ def build_cli_command(
     action = case["action"]
     cmd = list(cli_cmd)
     if action == "search":
-        cmd.extend(["search", case["query"], "-n", "5"])
+        cmd.extend(["search", case["query"], "-n", "5", "-f", "json"])
         if provider != "auto":
             cmd.extend(["-p", provider])
+        if no_cache:
+            cmd.append("--no-cache")
         if provider == "context7" and case.get("library"):
             cmd.extend(["-o", f"library={case['library']}"])
     else:
-        cmd.extend(["fetch", case["url"]])
+        cmd.extend(["fetch", case["url"], "-f", "json"])
         if provider != "auto":
             cmd.extend(["-p", provider])
         if no_cache:
@@ -193,12 +206,22 @@ def summarize_provider(provider: str, records: list[dict[str, Any]]) -> dict[str
     }
     failures = Counter(r["failure_kind"] for r in records if r.get("failure_kind"))
 
+    search_recs = [r for r in succeeded if r["action"] == "search"]
+    official_hits = [r for r in search_recs if r.get("eval", {}).get("official_domain_hit_at_3")]
+    uniq_domains = [r.get("eval", {}).get("unique_domains_at_5", 0) for r in search_recs]
+    avg_snips = [r.get("eval", {}).get("avg_snippet_chars", 0.0) for r in search_recs]
+    payload_sizes = [r["stdout_bytes"] for r in succeeded if isinstance(r.get("stdout_bytes"), int)]
+
     return {
         "provider": provider,
         "total": total,
         "succeeded": len(succeeded),
         "success_rate": round(len(succeeded) / max(1, total), 4),
         "hit_at_5_rate": round(len(hits) / max(1, total), 4),
+        "official_domain_hit_at_3": round(len(official_hits) / max(1, len(search_recs)), 4) if search_recs else None,
+        "avg_unique_domains_at_5": round(sum(uniq_domains) / len(uniq_domains), 2) if uniq_domains else None,
+        "avg_snippet_chars": round(sum(avg_snips) / len(avg_snips), 1) if avg_snips else None,
+        "median_payload_bytes": round(percentile(payload_sizes, 50), 0) if payload_sizes else 0,
         "citation_ok_rate": round(len(citations) / max(1, len(succeeded)), 4) if succeeded else 0.0,
         "date_present_rate": round(len(date_ok) / max(1, len(date_cases)), 4) if date_cases else None,
         "p50_ms": round(percentile(latencies, 50), 1),
@@ -216,17 +239,19 @@ def render_markdown(meta: dict[str, Any], summaries: list[dict[str, Any]]) -> st
         f"- **网络标签**：`{meta['network_label']}` (`direct={meta['direct']}`)",
         f"- **样本数**：{meta['case_count']} 条 · **仅免费模式**：`{meta['free']}`",
         "",
-        "| Provider | 成功/总数 | hit@5 | 引用可用率 | 日期标注率 | P50 (ms) | P95 (ms) | 单次成功成本 | 失败分布 |",
-        "|---|---:|---:|---:|---:|---:|---:|---|---|",
+        "| Provider | 成功/总数 | hit@5 | 官域@3 | 均域数@5 | 均摘要字 | 中位体积(B) | 日期率 | P50 (ms) | P95 (ms) | 失败分布 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for s in summaries:
         date_str = f"{s['date_present_rate']*100:.1f}%" if s["date_present_rate"] is not None else "N/A"
-        cost_str = ", ".join(f"{v} {k}" for k, v in s["cost_per_success"].items()) or "0"
+        off_str = f"{s['official_domain_hit_at_3']*100:.1f}%" if s.get("official_domain_hit_at_3") is not None else "N/A"
+        dom_str = f"{s['avg_unique_domains_at_5']:.1f}" if s.get("avg_unique_domains_at_5") is not None else "N/A"
+        snip_str = f"{s['avg_snippet_chars']:.0f}" if s.get("avg_snippet_chars") is not None else "N/A"
         fail_str = ", ".join(f"{k}:{v}" for k, v in s["failure_breakdown"].items()) or "-"
         lines.append(
             f"| `{s['provider']}` | {s['succeeded']}/{s['total']} | {s['hit_at_5_rate']*100:.1f}% | "
-            f"{s['citation_ok_rate']*100:.1f}% | {date_str} | {s['p50_ms']:.0f} | {s['p95_ms']:.0f} | "
-            f"{cost_str} | {fail_str} |"
+            f"{off_str} | {dom_str} | {snip_str} | {s.get('median_payload_bytes', 0):.0f} | "
+            f"{date_str} | {s['p50_ms']:.0f} | {s['p95_ms']:.0f} | {fail_str} |"
         )
     lines.append("")
     lines.append("> 注：`hit@5` 与引用可用率为启发式初判，已自动抽样 20% 写入 `*_review_20pct.jsonl` 供人工或 LLM 复核。")
@@ -322,6 +347,7 @@ def main() -> int:
             "ok": ok,
             "failure_kind": failure_kind,
             "wall_ms": wall_ms,
+            "stdout_bytes": len(proc.stdout.encode("utf-8")),
             "provider_latency_ms": data.get("latency_ms"),
             "cost": data.get("cost"),
             "eval": eval_scores,

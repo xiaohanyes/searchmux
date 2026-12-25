@@ -37,17 +37,24 @@ def test_removed_flags_rejected_and_long_content_not_truncated(isolated_env: Pat
     rt = make_runtime(isolated_env, handler)
     runner = CliRunner()
 
-    # --max-chars, -b/--budget, and --content must all be rejected by argparse
+    # Removed legacy flags (-b/--budget, --content, search --max-chars) must be rejected by argparse
     for bad_args in (
         ["search", "q", "--max-chars", "100"],
         ["search", "q", "--content"],
         ["search", "q", "-b", "0.05"],
-        ["fetch", "https://1.1.1.1/big", "--max-chars", "100"],
         ["fetch", "https://1.1.1.1/big", "-b", "0.05"],
         ["op", "anysearch.sub-domains", "-b", "0.05"],
     ):
         res = runner.invoke(cli, bad_args, obj=rt)
         assert res.exit_code == 2 and "unrecognized arguments" in res.output
+
+    # fetch --max-chars and --offset cleanly slice output while caching the full document
+    res_slice = runner.invoke(cli, ["fetch", "https://1.1.1.1/big", "-p", "anysearch", "--free", "--max-chars", "100"], obj=rt)
+    assert res_slice.exit_code == 0
+    slice_data = json.loads(res_slice.stdout)
+    assert len(slice_data["result"]["content"]) == 100
+    assert slice_data["result"]["meta"]["next_offset"] == 100
+    assert slice_data["result"]["meta"]["total_chars"] == 15000
 
     # Context7 search & AnySearch fetch + --raw preserve full 15,000-char payload untouched
     c7 = rt.router.search(SearchRequest(query="big", use="context7", raw=True))
@@ -216,7 +223,7 @@ def test_enable_and_disable_provider_enforced_across_cli_and_router(isolated_env
     assert called_hosts == []
 
     # 2. Explicit chain ignores disabled provider and runs enabled fallback
-    chain_res = runner.invoke(cli, ["search", "test", "-p", "exa,anysearch", "--free"], obj=rt)
+    chain_res = runner.invoke(cli, ["search", "test", "-p", "exa,anysearch", "--free", "-f", "json"], obj=rt)
     assert chain_res.exit_code == 0
     chain_data = json.loads(chain_res.stdout)
     assert chain_data["provider"] == "anysearch"
@@ -364,7 +371,7 @@ def test_provider_parity_recency_quality_and_typed_options(isolated_env: Path) -
     assert ex.ok is True
     assert captured[3]["body"]["excludeDomains"] == ["medium.com"]
     assert captured[3]["body"]["maxAgeHours"] == 24
-    assert captured[3]["body"]["contents"] == {"highlights": True, "summary": True}
+    assert captured[3]["body"]["contents"] == {"highlights": {"maxCharacters": 1600}, "summary": True}
     assert ex.meta == {"output": "Deep summary"}
 
     # AnySearch warns on unsupported --recency instead of silently ignoring

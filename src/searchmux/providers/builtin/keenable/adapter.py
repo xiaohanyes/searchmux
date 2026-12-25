@@ -17,6 +17,8 @@ from searchmux.core.models import (
 from searchmux.core.security import safe_error_body
 from searchmux.providers.base import (
     BaseAdapter,
+    clean_fetch_markdown,
+    clean_text_snippet,
     clean_raw_payload,
     normalize_published_date,
     parse_json_response,
@@ -127,6 +129,8 @@ class KeenableAdapter(BaseAdapter):
             "max_results": limit,
             "mode": search_mode,
         }
+        if "snippet_max_length" not in req.provider_opts and req.quality.lower() != "deep":
+            payload["snippet_max_length"] = 400 if req.quality.lower() == "fast" else 700
         if req.site:
             payload["site"] = req.site
         if req.recency:
@@ -143,7 +147,11 @@ class KeenableAdapter(BaseAdapter):
         for k, v in req.provider_opts.items():
             if k == "mode":
                 continue
-            payload[k] = parse_opt_value(v)
+            parsed = parse_opt_value(v)
+            if k == "snippet_max_length" and parsed == 0:
+                payload.pop("snippet_max_length", None)
+                continue
+            payload[k] = parsed
 
         resp = self.send(
             client_factory,
@@ -180,12 +188,13 @@ class KeenableAdapter(BaseAdapter):
             if not url:
                 continue
             published = row.get("published_at") or row.get("published")
+            title = clean_text_snippet(str(row.get("title") or ""))
             items.append(
                 SearchItem(
                     provider=self.id,
-                    title=str(row.get("title") or ""),
+                    title=title,
                     url=url,
-                    snippet=str(row.get("snippet") or ""),
+                    snippet=clean_text_snippet(str(row.get("snippet") or ""), title=title),
                     published=normalize_published_date(published),
                     score=None,
                     via=None,
@@ -254,7 +263,7 @@ class KeenableAdapter(BaseAdapter):
     def _row_to_fetch_item(self, row: dict[str, Any], requested_url: str) -> FetchItem:
         final_url = str(row.get("url") or requested_url).strip() or requested_url
         title = str(row.get("title") or "")
-        text = str(row.get("content") or "")
+        text = clean_fetch_markdown(str(row.get("content") or ""))
 
         meta: dict[str, Any] = {}
         if row.get("structured") is not None:

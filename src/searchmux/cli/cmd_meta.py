@@ -27,8 +27,8 @@ Providers (free/cost | additional strengths):
   context7  1000/mo free     official code docs ONLY (excluded from auto search; pin -p context7)
 
 Commands:
-  searchmux search "q" [-p P|P1,P2] [-n 5] [--recency week] [--quality fast|deep] [-o k=v] [--fanout] [--free] [--raw]
-  searchmux fetch URL [URL2...] [-p P|P1,P2] [-o k=v] [--free] [--no-cache] [--raw]
+  searchmux search "q" [-p P|P1,P2] [-n 5] [--recency week] [--quality fast|deep] [-f json|md] [-o k=v] [--fanout] [--no-cache] [--free] [--raw]
+  searchmux fetch URL [URL2...] [-p P|P1,P2] [-f json|md] [--max-chars N] [--offset N] [-o k=v] [--free] [--no-cache] [--raw]
   searchmux op [--all] | searchmux op <provider>.<op> [-o k=v]
   searchmux providers | doctor --direct | usage | config show | config set-priority <p1,p2>
 Security: NEVER read credentials.toml; paid calls are gated by allow_paid in config.toml."""
@@ -59,13 +59,19 @@ def register_meta_parsers(subparsers: argparse._SubParsersAction) -> None:
 
 def handle_providers(args: argparse.Namespace, ctx: RuntimeContext) -> None:
     def _health(pid: str) -> dict[str, object] | None:
-        direct_rec = ctx.store.get_health(pid, "direct")
-        proxy_rec = ctx.store.get_health(pid, "proxy")
         out: dict[str, object] = {}
-        if direct_rec:
-            out["direct"] = direct_rec.to_dict()
-        if proxy_rec:
-            out["proxy"] = proxy_rec.to_dict()
+        for ch in ("direct", "proxy"):
+            base_rec = ctx.store.get_health(pid, ch)
+            search_rec = ctx.store.get_health(pid, f"{ch}:search")
+            fetch_rec = ctx.store.get_health(pid, f"{ch}:fetch")
+            if base_rec or search_rec or fetch_rec:
+                rec_dict = base_rec.to_dict() if base_rec else (search_rec or fetch_rec).to_dict()  # type: ignore[union-attr]
+                rec_dict["channel"] = ch
+                if search_rec:
+                    rec_dict["search_circuit_open"] = search_rec.to_dict()["circuit_open"]
+                if fetch_rec:
+                    rec_dict["fetch_circuit_open"] = fetch_rec.to_dict()["circuit_open"]
+                out[ch] = rec_dict
         return out or None
 
     items = ctx.registry.list_summaries(

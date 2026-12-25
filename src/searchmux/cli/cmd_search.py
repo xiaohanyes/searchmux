@@ -5,7 +5,13 @@ from __future__ import annotations
 import argparse
 
 from searchmux.cli.context import RuntimeContext
-from searchmux.cli.output import emit_error, emit_json, parse_kv_options
+from searchmux.cli.output import (
+    emit_error,
+    emit_json,
+    emit_markdown,
+    format_search_markdown,
+    parse_kv_options,
+)
 from searchmux.core.models import InputError, SearchRequest
 
 
@@ -53,6 +59,15 @@ def register_search_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("-o", "--opt", dest="opts_raw", action="append", default=[], help="Extra/vendor option k=v (repeatable).")
     p.add_argument("--free", action="store_true", default=False, help="Force free-only mode (even when allow_paid = true).")
     p.add_argument("--fanout", action="store_true", default=False, help="Query chain providers in parallel and RRF-merge.")
+    p.add_argument("--no-cache", dest="no_cache", action="store_true", default=False, help="Bypass local search cache.")
+    p.add_argument(
+        "-f",
+        "--format",
+        dest="output_format",
+        default=None,
+        type=_ci_choice(("json", "md")),
+        help="Output format: json or md (default: config.toml default_output_format or json).",
+    )
     p.add_argument("--direct", action="store_true", default=False, help="Bypass OS proxy.")
     p.add_argument("--raw", action="store_true", default=False, help="Return lightly-cleaned raw vendor JSON.")
     p.set_defaults(handler=handle_search)
@@ -80,12 +95,21 @@ def handle_search(args: argparse.Namespace, ctx: RuntimeContext) -> None:
             no_key=False,
             prefer_free=args.free,
             direct=args.direct,
+            no_cache=args.no_cache,
             raw=args.raw,
         )
         resp = ctx.router.search(req)
     except InputError as exc:
         emit_error(str(exc), exit_code=exc.exit_code, secret_values=ctx.secret_values)
 
+    fmt = (args.output_format or ctx.config.default_output_format or "json").lower()
+    if fmt == "md" and not args.raw:
+        emit_markdown(
+            format_search_markdown(resp.to_dict()),
+            exit_code=resp.exit_code,
+            secret_values=ctx.secret_values,
+            warnings=resp.warnings,
+        )
     emit_json(
         resp.to_dict(),
         exit_code=resp.exit_code,

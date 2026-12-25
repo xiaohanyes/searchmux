@@ -23,10 +23,15 @@ allow_paid = false               # 全局默认付费开关（false = 免费额�
 # state_db = "./state.db"        # 可选：本地账本与缓存库路径（相对路径相对本目录解析）
 
 fetch_cache_ttl_seconds = 3600   # URL 抓取缓存有效期（秒）
+search_cache_ttl_seconds = 300   # 搜索结果短缓存有效期（秒；0 = 关闭）
 doctor_cache_ttl_seconds = 600   # doctor 探活缓存有效期（秒）
 circuit_breaker_threshold = 3    # 连续可重试失败次数达到阈值后熔断
 circuit_breaker_seconds = 300    # 熔断持续时长（秒）
 chain_deadline_seconds = 35.0    # 单次命令总墙钟超时预算（秒）
+fanout_soft_deadline_seconds = 3.0  # --fanout 软超时：达到 >=2 家成功返回后不再死等慢引擎
+default_snippet_max_chars = 700     # 搜索摘要默认字符上限（balanced=700, fast=400, deep=不限；0 = 不限制）
+default_fetch_max_chars = 18000     # 抓取输出默认字符上限（防宿主工具截断；完整正文仍存缓存，可用 --offset 零耗时翻页；0 = 不限制）
+default_output_format = "md"        # 默认输出格式："md"（AI 省 token 首选）| "json"（脚本解析可用 -f json）
 
 # 可选：自定义服务商优先级（按从高到低排列，同时作用于 search 与 fetch；留空则按「带 Key 免费优先 → 无 Key 免费 → 付费兜底」）
 # 也可用 `searchmux config set-priority keenable,exa,yuanbao,tavily,anysearch` 快捷设置
@@ -132,10 +137,15 @@ class AppConfig:
     allow_paid: bool = False
     usd_to_cny: float = 7.2
     fetch_cache_ttl_seconds: int = 3600
+    search_cache_ttl_seconds: int = 300
     doctor_cache_ttl_seconds: int = 600
     circuit_breaker_threshold: int = 3
     circuit_breaker_seconds: int = 300
     chain_deadline_seconds: float = 35.0
+    fanout_soft_deadline_seconds: float = 3.0
+    default_snippet_max_chars: int = 700
+    default_fetch_max_chars: int = 18000
+    default_output_format: str = "json"
     dns_timeout_seconds: float = 2.0
     provider_priority: list[str] = field(default_factory=list)
     default_search_chain: list[str] = field(default_factory=list)
@@ -428,6 +438,8 @@ def load_config(config_dir: Path | None = None) -> AppConfig:
         cfg.usd_to_cny = max(0.1, _parse_float(raw["usd_to_cny"], 7.2))
     if "fetch_cache_ttl_seconds" in raw:
         cfg.fetch_cache_ttl_seconds = max(0, _parse_int(raw["fetch_cache_ttl_seconds"], 3600))
+    if "search_cache_ttl_seconds" in raw:
+        cfg.search_cache_ttl_seconds = max(0, _parse_int(raw["search_cache_ttl_seconds"], 300))
     if "doctor_cache_ttl_seconds" in raw:
         cfg.doctor_cache_ttl_seconds = max(0, _parse_int(raw["doctor_cache_ttl_seconds"], 600))
     if "circuit_breaker_threshold" in raw:
@@ -436,6 +448,16 @@ def load_config(config_dir: Path | None = None) -> AppConfig:
         cfg.circuit_breaker_seconds = max(1, _parse_int(raw["circuit_breaker_seconds"], 300))
     if "chain_deadline_seconds" in raw:
         cfg.chain_deadline_seconds = max(1.0, _parse_float(raw["chain_deadline_seconds"], 35.0))
+    if "fanout_soft_deadline_seconds" in raw:
+        cfg.fanout_soft_deadline_seconds = max(0.5, _parse_float(raw["fanout_soft_deadline_seconds"], 3.0))
+    if "default_snippet_max_chars" in raw:
+        cfg.default_snippet_max_chars = max(0, _parse_int(raw["default_snippet_max_chars"], 700))
+    if "default_fetch_max_chars" in raw:
+        cfg.default_fetch_max_chars = max(0, _parse_int(raw["default_fetch_max_chars"], 18000))
+    if "default_output_format" in raw:
+        fmt = str(raw["default_output_format"]).strip().lower()
+        if fmt in ("json", "md"):
+            cfg.default_output_format = fmt
     if isinstance(raw.get("provider_priority"), list):
         cfg.provider_priority = list(
             dict.fromkeys(str(x).strip().lower() for x in raw["provider_priority"] if str(x).strip())

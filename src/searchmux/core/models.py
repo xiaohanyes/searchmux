@@ -43,6 +43,12 @@ FATAL_ERROR_KINDS = frozenset({
     ErrorKind.PAID_DISABLED,
 })
 
+# Target-page rejections (403/404/422 paywall/anti-bot) should fall back to another
+# provider for the current URL, but must NEVER poison the provider's circuit breaker.
+CIRCUIT_BREAKER_EXEMPT_KINDS = frozenset({
+    ErrorKind.POLICY_REJECTED,
+})
+
 
 class InputError(Exception):
     """User CLI input or configuration error (maps to ExitCode.AUTH_OR_BALANCE or 3/4)."""
@@ -79,6 +85,7 @@ class ProviderError(Exception):
         status_code: int | None = None,
         request_id: str | None = None,
         fallback_eligible: bool | None = None,
+        circuit_breaker_eligible: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -90,6 +97,11 @@ class ProviderError(Exception):
             kind not in FATAL_ERROR_KINDS
             if fallback_eligible is None
             else fallback_eligible
+        )
+        self.circuit_breaker_eligible = (
+            self.fallback_eligible and (kind not in CIRCUIT_BREAKER_EXEMPT_KINDS)
+            if circuit_breaker_eligible is None
+            else circuit_breaker_eligible
         )
 
 
@@ -155,6 +167,7 @@ class SearchRequest:
     no_key: bool = False
     prefer_free: bool = False
     direct: bool = False
+    no_cache: bool = False
     raw: bool = False
 
 
@@ -170,6 +183,8 @@ class FetchRequest:
     no_cache: bool = False
     allow_private: bool = False
     raw: bool = False
+    max_chars: int | None = None
+    offset: int = 0
 
 
 @dataclass(slots=True)
@@ -236,6 +251,7 @@ class SearchResponse:
     mode: str | None
     latency_ms: int
     cost: CostInfo
+    cached: bool = False
     attempts: list[AttemptRecord] = field(default_factory=list)
     results: list[SearchItem] = field(default_factory=list)
     raw: Any = None
@@ -253,6 +269,8 @@ class SearchResponse:
             "cost": self.cost.to_dict(),
             "attempts": [a.to_dict() for a in self.attempts],
         }
+        if self.cached:
+            payload["cached"] = True
         if self.raw is not None:
             payload["raw"] = self.raw
         else:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import html as _html
 import json
 import re
 import threading
@@ -99,6 +100,120 @@ _ANTIBOT_CONTENT_MARKERS = (
     "access to this page has been denied",
     "performing security verification",
 )
+
+_HALFWIDTH_CJK_TRANS = str.maketrans({
+    "｡": "。",
+    "､": "、",
+    "\u200b": "",
+    "\ufeff": "",
+})
+_BOILERPLATE_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"\[Skip to (?:main )?content\]\([^)]*\)"
+    r"|\[\]\(https?://[^)]*\)"
+    r"|\[Branches\]\([^)]*\)\[Tags\]\([^)]*\)"
+    r")\s*$",
+    re.IGNORECASE,
+)
+_EMPTY_MD_LINK_RE = re.compile(r"\[\]\(https?://[^)\s]+\)")
+_ORPHAN_ELLIPSIS_LINE_RE = re.compile(r"(?:\r?\n\s*(?:\.\.\.|…)\s*)+(?=\r?\n)")
+_MULTI_BLANK_LINES_RE = re.compile(r"\n{3,}")
+_HEADING_PILCROW_RE = re.compile(r"(?m)^(#{1,6}[ \t]+[^\n]+?)¶[ \t]*$")
+_LEADING_ORPHAN_MARKER_RE = re.compile(r"^\s*(?:[-•·*#]+|\.\.\.|…)\s*\n+")
+_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def close_unbalanced_fences(text: str) -> str:
+    """Balance unclosed Markdown code fences (dropping a dangling fence on the last line)."""
+    if not text or ("```" not in text and "~~~" not in text):
+        return text
+    lines = text.splitlines()
+    open_fence: tuple[str, int, int] | None = None  # (char, len, line_idx)
+    for idx, line in enumerate(lines):
+        m = _FENCE_LINE_RE.match(line)
+        if not m:
+            continue
+        marker = m.group(1)
+        ch, n = marker[0], len(marker)
+        if open_fence is None:
+            open_fence = (ch, n, idx)
+        elif open_fence[0] == ch and n >= open_fence[1] and line.strip() == marker:
+            open_fence = None
+    if open_fence is None:
+        return text
+    ch, n, open_idx = open_fence
+    # If nothing substantive follows the opening fence, drop the dangling opening line
+    if not any(ln.strip() for ln in lines[open_idx + 1 :]):
+        return "\n".join(lines[:open_idx]).rstrip()
+    return text.rstrip() + "\n" + (ch * n)
+
+
+def truncate_at_boundary(text: str, max_chars: int) -> str:
+    """Truncate text cleanly near a sentence or line boundary when exceeding max_chars."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    window = text[: max_chars + 1]
+    min_keep = int(max_chars * 0.6)
+    for sep in ("\n\n", "\n", "。", ". ", "！", "？", "! ", "? ", "；", "; "):
+        idx = window.rfind(sep)
+        if idx >= min_keep:
+            return close_unbalanced_fences(window[: idx + len(sep)].rstrip()) + "…"
+    return close_unbalanced_fences(text[: max(1, max_chars - 1)].rstrip()) + "…"
+
+
+def clean_text_snippet(text: str, *, title: str = "", max_chars: int = 0) -> str:
+    """Clean stray HTML entities, half-width CJK punctuation, repeated title echoes, and cap length."""
+    if not text:
+        return ""
+    cleaned = _html.unescape(text).translate(_HALFWIDTH_CJK_TRANS)
+    cleaned = cleaned.replace("<!--THE END-->", "").replace("\r\n", "\n")
+    cleaned = _HEADING_PILCROW_RE.sub(r"\1", cleaned)
+    cleaned = _ORPHAN_ELLIPSIS_LINE_RE.sub("\n", cleaned)
+    cleaned = _MULTI_BLANK_LINES_RE.sub("\n\n", cleaned).strip()
+    cleaned = _LEADING_ORPHAN_MARKER_RE.sub("", cleaned).strip()
+    # Strip repeated leading title echoes (e.g. Yuanbao repeating the page title 2-3x at start)
+    clean_title = _html.unescape(title).translate(_HALFWIDTH_CJK_TRANS).strip()
+    if len(clean_title) >= 6:
+        stripped = cleaned
+        echoes = 0
+        while stripped.startswith(clean_title):
+            rest = stripped[len(clean_title) :].lstrip(" \t\r\n-:|·")
+            if not rest:
+                break
+            stripped = rest
+            echoes += 1
+        if echoes >= 2:
+            cleaned = f"{clean_title}\n{stripped}"
+    if max_chars > 0 and len(cleaned) > max_chars:
+        cleaned = truncate_at_boundary(cleaned, max_chars)
+    else:
+        cleaned = close_unbalanced_fences(cleaned)
+    return cleaned
+
+
+def clean_fetch_markdown(text: str) -> str:
+    """Strip common extractor boilerplate (Skip to content, empty links, stray HTML entities)."""
+    if not text:
+        return ""
+    cleaned = _html.unescape(text).translate(_HALFWIDTH_CJK_TRANS)
+    cleaned = cleaned.replace("<!--THE END-->", "")
+    lines = cleaned.splitlines()
+    # Strip leading boilerplate/navigation lines only near the top of the document
+    start = 0
+    while start < min(len(lines), 12):
+        ln = lines[start].strip()
+        if not ln:
+            start += 1
+            continue
+        no_empty_links = _EMPTY_MD_LINK_RE.sub("", ln).strip()
+        if not no_empty_links or _BOILERPLATE_LINE_RE.match(no_empty_links):
+            start += 1
+            continue
+        break
+    if start > 0:
+        lines = lines[start:]
+    result = _HEADING_PILCROW_RE.sub(r"\1", "\n".join(lines))
+    return _MULTI_BLANK_LINES_RE.sub("\n\n", result).strip()
 
 
 def normalize_published_date(raw: Any, *, default_tz: timezone | None = None) -> str | None:

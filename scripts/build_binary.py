@@ -47,13 +47,14 @@ def _default_asset_name() -> str:
     return f"searchmux-{os_label}-{arch_label}"
 
 
-def build_binary(*, work_dir: Path, dist_dir: Path) -> Path:
+def build_binary(*, work_dir: Path, dist_dir: Path, onefile: bool = False) -> Path:
     exe_name = "searchmux.exe" if os.name == "nt" else "searchmux"
     cmd = [
         sys.executable,
         "-m",
         "PyInstaller",
-        "--onefile",
+        "--onefile" if onefile else "--onedir",
+        *([] if onefile else ["--contents-directory", "_internal"]),
         "--clean",
         "--noconfirm",
         "--name",
@@ -89,7 +90,7 @@ def build_binary(*, work_dir: Path, dist_dir: Path) -> Path:
 
     print("Running:", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, cwd=str(ROOT))
-    out_bin = dist_dir / exe_name
+    out_bin = (dist_dir / exe_name) if onefile else (dist_dir / "searchmux" / exe_name)
     if not out_bin.is_file():
         raise FileNotFoundError(f"Expected built binary at {out_bin}")
     if os.name != "nt":
@@ -97,15 +98,35 @@ def build_binary(*, work_dir: Path, dist_dir: Path) -> Path:
     return out_bin
 
 
-def package_release_archive(binary_path: Path, *, package_dir: Path, asset_name: str) -> Path:
+def _iter_bundle_files(binary_path: Path, *, onefile: bool) -> list[tuple[Path, str]]:
+    """Return (src_path, rel_path_in_bundle) for executable and any _internal runtime files."""
+    files: list[tuple[Path, str]] = [(binary_path, binary_path.name)]
+    if not onefile:
+        internal_dir = binary_path.parent / "_internal"
+        if internal_dir.is_dir():
+            for p in sorted(internal_dir.rglob("*")):
+                if p.is_file():
+                    rel = p.relative_to(binary_path.parent).as_posix()
+                    files.append((p, rel))
+    return files
+
+
+def package_release_archive(
+    binary_path: Path,
+    *,
+    package_dir: Path,
+    asset_name: str,
+    onefile: bool = False,
+) -> Path:
     package_dir.mkdir(parents=True, exist_ok=True)
     bundle_root = "searchmux"
-    bin_rel = f"{bundle_root}/{binary_path.name}"
+    runtime_files = _iter_bundle_files(binary_path, onefile=onefile)
 
     if os.name == "nt":
         archive = package_dir / f"{asset_name}.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.write(binary_path, arcname=bin_rel)
+            for src_path, rel_name in runtime_files:
+                zf.write(src_path, arcname=f"{bundle_root}/{rel_name}")
             for fname in SKILL_DIST_FILES:
                 src = SKILL_DIR / fname
                 if src.is_file():
@@ -114,10 +135,12 @@ def package_release_archive(binary_path: Path, *, package_dir: Path, asset_name:
 
     archive = package_dir / f"{asset_name}.tar.gz"
     with tarfile.open(archive, "w:gz") as tf:
-        info = tf.gettarinfo(str(binary_path), arcname=bin_rel)
-        info.mode = 0o755
-        with binary_path.open("rb") as fh:
-            tf.addfile(info, fh)
+        for src_path, rel_name in runtime_files:
+            info = tf.gettarinfo(str(src_path), arcname=f"{bundle_root}/{rel_name}")
+            if src_path == binary_path:
+                info.mode = 0o755
+            with src_path.open("rb") as fh:
+                tf.addfile(info, fh)
         for fname in SKILL_DIST_FILES:
             src = SKILL_DIR / fname
             if src.is_file():
@@ -126,7 +149,13 @@ def package_release_archive(binary_path: Path, *, package_dir: Path, asset_name:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build standalone searchmux single-file executable.")
+    parser = argparse.ArgumentParser(description="Build standalone searchmux executable (--onedir by default for fast startup).")
+    parser.add_argument(
+        "--onefile",
+        action="store_true",
+        default=False,
+        help="Build a single-file binary instead of fast-startup --onedir + _internal/.",
+    )
     parser.add_argument(
         "--no-install-skill",
         action="store_true",
@@ -148,20 +177,33 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="searchmux-build-") as tmp:
         work_dir = Path(tmp)
         dist_dir = work_dir / "dist"
-        built = build_binary(work_dir=work_dir, dist_dir=dist_dir)
+        built = build_binary(work_dir=work_dir, dist_dir=dist_dir, onefile=args.onefile)
         size_mb = built.stat().st_size / (1024 * 1024)
-        print(f"Built standalone binary: {built.name} ({size_mb:.2f} MB)")
+        mode_lbl = "onefile" if args.onefile else "onedir"
+        print(f"Built standalone binary ({mode_lbl}): {built.name} ({size_mb:.2f} MB)")
 
         if not args.no_install_skill:
             dest = SKILL_DIR / built.name
             shutil.copy2(built, dest)
             if os.name != "nt":
                 dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            dest_internal = SKILL_DIR / "_internal"
+            if dest_internal.exists():
+                shutil.rmtree(dest_internal)
+            if not args.onefile:
+                src_internal = built.parent / "_internal"
+                if src_internal.is_dir():
+                    shutil.copytree(src_internal, dest_internal)
             print(f"Installed into skill folder: {dest}")
 
         if args.package_dir is not None:
             asset = args.asset_name.strip() or _default_asset_name()
-            archive = package_release_archive(built, package_dir=args.package_dir, asset_name=asset)
+            archive = package_release_archive(
+                built,
+                package_dir=args.package_dir,
+                asset_name=asset,
+                onefile=args.onefile,
+            )
             arch_mb = archive.stat().st_size / (1024 * 1024)
             print(f"Packaged release archive: {archive} ({arch_mb:.2f} MB)")
 

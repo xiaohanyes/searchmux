@@ -18,7 +18,9 @@ from searchmux.core.models import (
 )
 from searchmux.providers.base import (
     BaseAdapter,
+    clean_fetch_markdown,
     clean_raw_payload,
+    clean_text_snippet,
     normalize_published_date,
     parse_json_response,
     parse_opt_value,
@@ -64,7 +66,8 @@ class ExaAdapter(BaseAdapter):
         limit = max(1, min(req.limit, self.manifest.limits.max_results))
         search_type = req.provider_opts.get("type") or _QUALITY_TO_TYPE.get(req.quality.lower(), "auto")
 
-        contents: dict[str, Any] = {"highlights": True}
+        hl_chars = {"fast": 400, "balanced": 700, "deep": 1600}.get(req.quality.lower(), 700)
+        contents: dict[str, Any] = {"highlights": {"maxCharacters": hl_chars}}
 
         payload: dict[str, Any] = {
             "query": req.query.strip(),
@@ -148,12 +151,13 @@ class ExaAdapter(BaseAdapter):
 
             score_raw = row.get("score")
             published = row.get("publishedDate") or row.get("published")
+            title = clean_text_snippet(str(row.get("title") or ""))
             items.append(
                 SearchItem(
                     provider=self.id,
-                    title=str(row.get("title") or ""),
+                    title=title,
                     url=url,
-                    snippet=snippet,
+                    snippet=clean_text_snippet(snippet, title=title),
                     published=normalize_published_date(published),
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=None,
@@ -164,7 +168,7 @@ class ExaAdapter(BaseAdapter):
 
     def _row_to_fetch_item(self, row: dict[str, Any], requested_url: str) -> FetchItem:
         title = str(row.get("title") or "")
-        text = str(row.get("text") or "")
+        text = clean_fetch_markdown(str(row.get("text") or ""))
         highlights = row.get("highlights")
         summary = row.get("summary")
         if not text.strip():
@@ -227,8 +231,21 @@ class ExaAdapter(BaseAdapter):
         rows = result_container(data, "results", provider=self.id)
         if not rows:
             statuses = data.get("statuses") or []
-            reason = str(statuses[0].get("error", "no contents returned")) if statuses and isinstance(statuses[0], dict) else "no results"
-            raise ProviderError(f"exa fetch: {reason}", kind=ErrorKind.UPSTREAM_ERROR, provider=self.id)
+            st0 = statuses[0] if statuses and isinstance(statuses[0], dict) else {}
+            err_obj = st0.get("error")
+            reason = str(err_obj or "no contents returned") if st0 else "no results"
+            err_http = err_obj.get("httpStatusCode") if isinstance(err_obj, dict) else st0.get("httpStatusCode")
+            err_tag = str(err_obj.get("tag") or "").upper() if isinstance(err_obj, dict) else ""
+            is_target_reject = (
+                err_http in (403, 404, 410, 422, 451)
+                or err_tag in ("SOURCE_NOT_AVAILABLE", "CRAWL_NOT_FOUND", "CRAWL_FORBIDDEN", "CRAWL_BLOCKED")
+            )
+            raise ProviderError(
+                f"exa fetch: {reason}",
+                kind=ErrorKind.POLICY_REJECTED if is_target_reject else ErrorKind.UPSTREAM_ERROR,
+                provider=self.id,
+                status_code=err_http if isinstance(err_http, int) else None,
+            )
         first = rows[0] if isinstance(rows[0], dict) else {}
         if req.raw:
             self._last_raw = clean_raw_payload(first)

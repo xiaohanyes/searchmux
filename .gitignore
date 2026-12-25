@@ -14,6 +14,7 @@ docs/
 release-artifacts/
 skill/searchmux
 skill/searchmux.exe
+skill/_internal/
 skill/credentials.toml
 skill/state.db*
 .tmp_state/

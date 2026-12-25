@@ -73,6 +73,7 @@ class StateStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.Lock()
         self._last_origin_prune: float = 0.0
+        self._last_search_cache_prune: float = 0.0
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -142,6 +143,17 @@ class StateStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_url_origins_updated_at
                     ON url_origins(updated_at);
+
+                CREATE TABLE IF NOT EXISTS search_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    cached_at REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_search_cache_expires
+                    ON search_cache(expires_at);
                 """
             )
             # Transparent migration for existing SQLite databases created before quota_units / quota_unit / meta_json existed
@@ -367,6 +379,81 @@ class StateStore:
                 (key, url, provider, title, content, orig_len, ts, ts + ttl_seconds, meta_json),
             )
 
+    # ---- search cache -------------------------------------------------
+    def get_cached_search(
+        self,
+        cache_key: str,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        if not cache_key:
+            return None
+        ts = time.time() if now is None else now
+        key = self._url_hash(cache_key)
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT provider, mode, payload_json, cached_at
+                    FROM search_cache
+                    WHERE cache_key = ? AND expires_at > ?
+                    """,
+                    (key, ts),
+                ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None:
+            return None
+        try:
+            payload = json.loads(str(row["payload_json"]))
+            if not isinstance(payload, dict):
+                return None
+        except ValueError:
+            return None
+        return {
+            "provider": str(row["provider"]),
+            "mode": str(row["mode"]),
+            "payload": payload,
+            "cached_at": float(row["cached_at"]),
+        }
+
+    def put_cached_search(
+        self,
+        *,
+        cache_key: str,
+        provider: str,
+        mode: str,
+        payload: dict[str, Any],
+        ttl_seconds: int,
+        now: float | None = None,
+    ) -> None:
+        if not cache_key or ttl_seconds <= 0:
+            return
+        ts = time.time() if now is None else now
+        key = self._url_hash(cache_key)
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        try:
+            with self._write_lock, self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO search_cache
+                        (cache_key, provider, mode, payload_json, cached_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cache_key) DO UPDATE SET
+                        provider = excluded.provider,
+                        mode = excluded.mode,
+                        payload_json = excluded.payload_json,
+                        cached_at = excluded.cached_at,
+                        expires_at = excluded.expires_at
+                    """,
+                    (key, provider, mode, payload_json, ts, ts + ttl_seconds),
+                )
+                if ts - self._last_search_cache_prune >= 300.0:
+                    conn.execute("DELETE FROM search_cache WHERE expires_at <= ?", (ts,))
+                    self._last_search_cache_prune = ts
+        except sqlite3.OperationalError:
+            return
+
     # ---- health & circuit breaker -------------------------------------
     def get_health(self, provider: str, channel: str) -> HealthRecord | None:
         with self._connect() as conn:
@@ -448,19 +535,27 @@ class StateStore:
                 )
             return self.get_health(provider, channel)  # type: ignore[return-value]
 
+    @staticmethod
+    def _circuit_channel(channel: str, op_kind: str | None = None) -> str:
+        if op_kind:
+            return f"{channel}:{op_kind}"
+        return channel
+
     def record_call_outcome(
         self,
         *,
         provider: str,
         channel: str,
         ok: bool,
+        op_kind: str | None = None,
         threshold: int = 3,
         open_seconds: int = 300,
         now: float | None = None,
     ) -> None:
         ts = time.time() if now is None else now
+        ch_key = self._circuit_channel(channel, op_kind)
         with self._write_lock:
-            existing = self.get_health(provider, channel)
+            existing = self.get_health(provider, ch_key)
             failures = 0 if ok else ((existing.consecutive_failures if existing else 0) + 1)
             open_until = ts + open_seconds if (not ok and failures >= threshold) else 0.0
             with self._connect() as conn:
@@ -474,11 +569,32 @@ class StateStore:
                         consecutive_failures = excluded.consecutive_failures,
                         circuit_open_until = excluded.circuit_open_until
                     """,
-                    (provider, channel, 1 if ok else 0, existing.checked_at if existing else 0.0, failures, open_until),
+                    (provider, ch_key, 1 if ok else 0, existing.checked_at if existing else 0.0, failures, open_until),
                 )
+                # Keep base channel healthy when an op succeeds (clears stale base-channel circuit)
+                if ok and op_kind is not None:
+                    conn.execute(
+                        """
+                        UPDATE health_state
+                        SET reachable = 1, consecutive_failures = 0, circuit_open_until = 0
+                        WHERE provider = ? AND channel = ?
+                        """,
+                        (provider, channel),
+                    )
 
-    def is_circuit_open(self, provider: str, channel: str, *, now: float | None = None) -> bool:
+    def is_circuit_open(
+        self,
+        provider: str,
+        channel: str,
+        *,
+        op_kind: str | None = None,
+        now: float | None = None,
+    ) -> bool:
         ts = time.time() if now is None else now
+        if op_kind:
+            op_rec = self.get_health(provider, self._circuit_channel(channel, op_kind))
+            if op_rec and op_rec.circuit_open_until > ts:
+                return True
         rec = self.get_health(provider, channel)
         return bool(rec and rec.circuit_open_until > ts)
 

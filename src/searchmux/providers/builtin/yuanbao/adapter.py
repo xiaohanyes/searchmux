@@ -17,6 +17,7 @@ from searchmux.core.models import (
 from searchmux.providers.base import (
     BaseAdapter,
     clean_raw_payload,
+    clean_text_snippet,
     normalize_published_date,
     parse_json_response,
     parse_opt_value,
@@ -224,24 +225,29 @@ class YuanbaoAdapter(BaseAdapter):
             seen_urls.add(dedup_key)
             kept_pages.append(page)
 
+            title = str(page.get("title") or "")
             passage = str(page.get("passage") or "").strip()
             content_txt = str(page.get("content") or "").strip()
             content_out: str | None = None
             if need_content and content_txt:
-                snippet_out = passage or content_txt
+                snippet_out = clean_text_snippet(passage or content_txt, title=title)
                 if (
                     passage
                     and len(content_txt) > len(passage)
                     and " ".join(content_txt.split()) != " ".join(passage.split())
                 ):
-                    content_out = content_txt
+                    content_out = clean_text_snippet(content_txt, title=title)
             else:
-                snippet_out = content_txt if len(content_txt) > len(passage) else (passage or content_txt)
+                # Prefer concise `passage` over multi-KB `content` to prevent context bloat,
+                # falling back to truncated `content` only when `passage` is empty or ultra-short.
+                raw_snip = passage if len(passage) >= 80 or len(passage) >= len(content_txt) else content_txt
+                cap = 0 if req.quality.lower() == "deep" else (400 if req.quality.lower() == "fast" else 700)
+                snippet_out = clean_text_snippet(raw_snip, title=title, max_chars=cap)
             score_raw = page.get("score")
             items.append(
                 SearchItem(
                     provider=self.id,
-                    title=str(page.get("title") or ""),
+                    title=clean_text_snippet(title),
                     url=url,
                     snippet=snippet_out,
                     published=normalize_published_date(page.get("date"), default_tz=_CST),
@@ -250,9 +256,8 @@ class YuanbaoAdapter(BaseAdapter):
                     content=content_out,
                 )
             )
-            if len(items) >= limit:
-                break
 
         if req.raw:
-            self._last_raw = clean_raw_payload({"pages": kept_pages})
+            self._last_raw = clean_raw_payload({"pages": kept_pages[:limit]})
+        # Return all deduplicated pages (router applies noise demotion, domain diversity, and [:limit])
         return items, warnings

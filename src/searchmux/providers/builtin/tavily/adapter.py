@@ -18,7 +18,9 @@ from searchmux.core.models import (
 )
 from searchmux.providers.base import (
     BaseAdapter,
+    clean_fetch_markdown,
     clean_raw_payload,
+    clean_text_snippet,
     detect_antibot_challenge,
     normalize_published_date,
     parse_json_response,
@@ -35,10 +37,10 @@ _VALID_RECENCY = frozenset({"day", "week", "month", "year"})
 
 
 def _clean_tavily_text(text: str) -> str:
-    """Strip harmless extractor artifacts (zero-width spaces, HTML end markers) without truncating content."""
+    """Strip harmless extractor artifacts (zero-width spaces, HTML entities/markers) without truncating content."""
     if not text:
         return ""
-    return text.replace("\u200b", "").replace("<!--THE END-->", "").strip()
+    return clean_text_snippet(text)
 
 
 class TavilyAdapter(BaseAdapter):
@@ -125,7 +127,7 @@ class TavilyAdapter(BaseAdapter):
             items.append(
                 SearchItem(
                     provider=self.id,
-                    title=str(row.get("title") or ""),
+                    title=_clean_tavily_text(str(row.get("title") or "")),
                     url=url,
                     snippet=_clean_tavily_text(str(row.get("content") or row.get("snippet") or "")),
                     published=normalize_published_date(published),
@@ -175,7 +177,7 @@ class TavilyAdapter(BaseAdapter):
         if req.raw:
             self._last_raw = clean_raw_payload(first)
         title = str(first.get("title") or "")
-        text = str(first.get("raw_content") or first.get("content") or "")
+        text = clean_fetch_markdown(str(first.get("raw_content") or first.get("content") or ""))
         if not text.strip():
             raise ProviderError(
                 "tavily fetch: empty content returned",
@@ -242,7 +244,7 @@ class TavilyAdapter(BaseAdapter):
                 if not isinstance(row, dict):
                     continue
                 r_url = str(row.get("url") or "").strip()
-                text = str(row.get("raw_content") or row.get("content") or "")
+                text = clean_fetch_markdown(str(row.get("raw_content") or row.get("content") or ""))
                 title = str(row.get("title") or "")
                 if not r_url or not text.strip():
                     continue

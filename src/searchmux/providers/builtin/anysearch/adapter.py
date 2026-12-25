@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from searchmux.core.http import HttpClientFactory
+from searchmux.core.http import HttpClientFactory, HttpResponse
 from searchmux.core.models import (
     ErrorKind,
     FetchItem,
@@ -18,7 +18,9 @@ from searchmux.core.models import (
 from searchmux.core.security import safe_error_body
 from searchmux.providers.base import (
     BaseAdapter,
+    clean_fetch_markdown,
     clean_raw_payload,
+    clean_text_snippet,
     normalize_published_date,
     parse_json_response,
     parse_opt_value,
@@ -44,6 +46,31 @@ def _is_redundant_content(snippet: str, raw_content: str) -> bool:
 
 class AnySearchAdapter(BaseAdapter):
     """Official AnySearch API with strict HTTP 402 credential-body suppression."""
+
+    def classify_http_error(
+        self,
+        resp: HttpResponse,
+        *,
+        mode: str,
+        operation: str,
+    ) -> ProviderError:
+        """Treat target-page 404/422 extraction failures on /v1/extract as POLICY_REJECTED."""
+        if operation == "fetch" and resp.status_code in (404, 422):
+            request_id = resp.headers.get("x-request-id") or resp.headers.get("request-id")
+            msg = safe_error_body(
+                resp.status_code,
+                resp.text,
+                sensitive_statuses=self.manifest.safety.sensitive_error_statuses,
+                request_id=request_id,
+            )
+            return ProviderError(
+                f"{self.id} {operation}: {msg}",
+                kind=ErrorKind.POLICY_REJECTED,
+                provider=self.id,
+                status_code=resp.status_code,
+                request_id=request_id,
+            )
+        return super().classify_http_error(resp, mode=mode, operation=operation)
 
     def _check_api_code(
         self,
@@ -182,9 +209,9 @@ class AnySearchAdapter(BaseAdapter):
             items.append(
                 SearchItem(
                     provider=self.id,
-                    title=str(row.get("title") or ""),
+                    title=clean_text_snippet(str(row.get("title") or "")),
                     url=url,
-                    snippet=snippet,
+                    snippet=clean_text_snippet(snippet, title=str(row.get("title") or "")),
                     published=normalize_published_date(published_raw),
                     score=float(score_raw) if isinstance(score_raw, (int, float)) else None,
                     via=str(via_raw) if via_raw else None,
@@ -231,7 +258,7 @@ class AnySearchAdapter(BaseAdapter):
         if req.raw:
             self._last_raw = clean_raw_payload(inner)
         title = str(inner.get("title") or "")
-        text = str(inner.get("content") or "")
+        text = clean_fetch_markdown(str(inner.get("content") or ""))
         if not text.strip():
             raise ProviderError(
                 "anysearch fetch: empty content returned",

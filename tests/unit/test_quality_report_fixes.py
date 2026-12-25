@@ -84,7 +84,7 @@ def test_truncation_warnings_and_meta_consistent_for_keenable_and_anysearch(isol
             )
         return HttpResponse(404)
 
-    rt = make_runtime(isolated_env, handler, keys={"keenable": "k", "anysearch": "a"})
+    rt = make_runtime(isolated_env, handler, keys={"keenable": "k", "anysearch": "a"}, config_overrides={"default_fetch_max_chars": 0})
     k_resp = rt.router.fetch(FetchRequest(url="https://1.1.1.1/paper.pdf", use="keenable", no_cache=True))
     assert k_resp.ok is True and k_resp.result is not None
     assert k_resp.result.meta == {"truncated": True, "total_chars": 70895}

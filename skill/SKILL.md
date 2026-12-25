@@ -20,11 +20,16 @@ Prefer the two-step flow: **`search`** first with lean snippets to screen candid
 - **`op [<provider>.<op>]`**: Lists or invokes provider-specific endpoints beyond search/fetch.
 
 **Omit `-p` by default.**
-- On `search`, `auto` skips disabled providers; if `provider_priority` (or `default_search_chain`) is set in `config.toml`, it follows that order first, otherwise it prioritizes **keyed free quotas first** (`keenable` → `exa` → `yuanbao` → `tavily` → `anysearch`, with non-Chinese queries automatically preferring global providers before `yuanbao`), then **keyless free quotas** (`keenable` → `tavily` → `anysearch`), and fails over automatically on errors or single-provider 401/402.
-- On `fetch`, `auto` automatically applies **Search-to-Fetch Affinity**: if a URL was recently returned by provider `A` (including `context7` docs), `auto` tries `A` first (to hit its index cache / doc chunks) and seamlessly falls back to the default fetch chain (`keenable` → `exa` → `tavily` → `anysearch`) if `A` doesn't support `fetch` (e.g. `yuanbao`) or fails / hits anti-bot protection.
+- On `search`, `auto` skips disabled providers; if `provider_priority` (or `default_search_chain`) is set in `config.toml`, it follows that order first, otherwise it uses **intent-aware keyed-free routing**:
+  - **English / global / technical docs**: `exa` → `keenable` → `tavily` → `anysearch` (auto-demoting `yuanbao`, and shifting `exa` behind `keenable` if free remaining drops below \$1.5).
+  - **Chinese freshness / live / policy / market queries** (or with `--recency`): `yuanbao` → `exa` → `keenable` → `tavily` → `anysearch`.
+  - **Chinese general queries**: `exa` → `yuanbao` → `keenable` → `tavily` → `anysearch`.
+  - Keyless fallback when no keys are configured: `keenable` → `tavily` → `anysearch`.
+  - Clean search hits are cached locally for 5 minutes (pass `--no-cache` for live re-query).
+- On `fetch`, `auto` applies **Search-to-Fetch Affinity** (trying the provider that surfaced the URL first, including `context7` docs), boosts targeted extractors when `-o prompt=` or `-o query=` is passed, falls back along `keenable` → `exa` → `tavily` → `anysearch`, and short-circuits early on repeated target-page rejections (404/paywall/anti-bot) without tripping provider circuit breakers.
 - Per-provider free quotas (`/day` or `/month`, by count/credits or native currency `USD`/`CNY`) and paid-overage permissions (`allow_paid`) are controlled solely via `config.toml` (`[providers.<id>]` overrides global `allow_paid`). Pin `-p` only when you want a specific provider's strength (or `context7` search, which is excluded from `auto`).
 
-> **Context-Budget Tip**: `searchmux` never silently truncates content. To avoid oversized tool outputs getting chopped by the host harness, keep `search` lean (e.g. `-o snippet_max_length=1200` on `keenable` for long docs/Chinese queries; avoid uncapped full-page flags like `exa -o contents='{"text":true}'`, `yuanbao -o NeedContent=true`, or `tavily -o include_raw_content=markdown` unless `-n 1..2` or explicitly capped).
+> **Context-Budget & AI-First Output**: Defaults to ultra-lean Markdown (`default_output_format = "md"` in `config.toml`; pass `-f json` for structured JSON). `search` automatically caps snippets by quality (`fast=400`, `balanced=700`, `deep=uncapped`) and `fetch` slices output at 18,000 chars while caching the full document in SQLite (page through huge PDFs/docs at 0ms cost via `--offset <next_offset>`, or pass `--max-chars 0` for unlimited).
 
 ## 2. Providers
 
@@ -44,8 +49,8 @@ All 6 general providers can search any web topic and support `fetch` (except `yu
 
 ```bash
 # Default free-first web search & single/batch webpage fetch
-<skill_cli> search "query" [-p P|P1,P2] [-n 5] [--recency day|week|month|year] [--quality fast|balanced|deep] [-o k=v] [--fanout] [--free] [--direct] [--raw]
-<skill_cli> fetch <url1> [url2 ...] [-p P|P1,P2] [-o k=v] [--urls-file path] [--no-cache] [--free] [--direct] [--raw]
+<skill_cli> search "query" [-p P|P1,P2] [-n 5] [--recency day|week|month|year] [--quality fast|balanced|deep] [-f json|md] [-o k=v] [--fanout] [--no-cache] [--free] [--direct] [--raw]
+<skill_cli> fetch <url1> [url2 ...] [-p P|P1,P2] [-f json|md] [--max-chars 18000] [--offset 0] [-o k=v] [--urls-file path] [--no-cache] [--free] [--direct] [--raw]
 
 # Provider-specific features
 <skill_cli> search "App Router streaming" -p context7 -o library=next.js -o version=15.0.0
@@ -68,13 +73,15 @@ All 6 general providers can search any web topic and support `fetch` (except `yu
 
 - **Common `-o` filters**: `-o site=docs.python.org`, `-o lang=zh`, `-o region=cn|global`.
 - **Auto-typed `-o k=v`**: `true`/`false`, ints, floats, and JSON arrays/objects (`-o exclude_domains='["a.com"]'`) parse automatically (works in bash/zsh/`pwsh 7`; in Windows `cmd.exe`, use escaped double quotes `\"` instead of single quotes).
-- **`--fanout`**: runs multiple providers in parallel (e.g. `-p keenable,exa --fanout`) and RRF-merges results.
+- **`--fanout`**: runs multiple providers in parallel (e.g. `-p exa,yuanbao --fanout`) with a 3s soft deadline once ≥2 providers succeed, weighted RRF fusion, strict URL dedup, and domain diversity capping.
 - **`--raw`**: returns lightly cleaned vendor JSON (strips icon/image bloat only, no truncation, bypasses cache on both single and batch `fetch`).
-- **Output shapes** (pure JSON on `stdout`; `warnings` also echo to `stderr`):
-  - `search`: `{ok, provider, mode, latency_ms, cost, attempts, results: [{provider, title, url, snippet, published (ISO 8601|null), score, via, content?}], meta?, warnings?}`
-  - Single `fetch`: `{ok, provider, mode, latency_ms, cached, cost, attempts, result: {provider, url, title, content, meta?: {truncated?, total_chars?, next_offset?, ...}}, warnings?}`
-  - Batch `fetch` (2+ URLs or `--urls-file`): `{ok, batch: true, count, succeeded, failed, latency_ms, cost, items: [{ok, provider, mode, cached, result|raw, error?}], warnings?}`
-  - `op`: `{ok, provider, op, mode, latency_ms, cost, attempts, data, warnings?}`
+- **Output shapes**:
+  - Default **`md`** (ultra-lean Markdown on `stdout`, warnings on `stderr`): `[provider]` + numbered title/date/URL/snippet on `search`; `# Title` + `URL` + Markdown body + `[Showing chars ...; next: --offset N]` on `fetch`.
+  - **`-f json`** (or `op`/`providers`/`usage`): pure JSON on `stdout`:
+    - `search`: `{ok, provider, mode, latency_ms, cost, attempts, results: [{provider, title, url, snippet, published (ISO 8601|null), score, via, content?}], meta?, warnings?}`
+    - Single `fetch`: `{ok, provider, mode, latency_ms, cached, cost, attempts, result: {provider, url, title, content, meta?: {truncated?, total_chars?, offset?, next_offset?, ...}}, warnings?}`
+    - Batch `fetch` (2+ URLs or `--urls-file`): `{ok, batch: true, count, succeeded, failed, latency_ms, cost, items: [{ok, provider, mode, cached, result|raw, error?}], warnings?}`
+    - `op`: `{ok, provider, op, mode, latency_ms, cost, attempts, data, warnings?}`
 
 ## 4. Exit Codes
 

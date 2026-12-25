@@ -5,10 +5,15 @@ allow_paid = false               # 全局默认付费开关（false = 免费额�
 state_db = "./state.db"          # 账本、fetch 缓存与探活状态保存在本 Skill 目录内
 
 fetch_cache_ttl_seconds = 3600
+search_cache_ttl_seconds = 300
 doctor_cache_ttl_seconds = 600
 circuit_breaker_threshold = 3
 circuit_breaker_seconds = 300
 chain_deadline_seconds = 35.0
+fanout_soft_deadline_seconds = 3.0
+default_snippet_max_chars = 700
+default_fetch_max_chars = 18000
+default_output_format = "md"
 
 # 可选：自定义服务商优先级（按从高到低排列，同时作用于 search 与 fetch；留空则按「带 Key 免费优先 → 无 Key 免费 → 付费兜底」）
 # 也可用 `searchmux config set-priority keenable,exa,yuanbao,tavily,anysearch` 快捷设置

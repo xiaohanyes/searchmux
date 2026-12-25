@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import queue
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -28,14 +30,43 @@ from searchmux.core.models import (
     SearchRequest,
     SearchResponse,
 )
-from searchmux.core.pricing import check_paid_allowed, convert_currency, estimate_cost, parse_quota
+from searchmux.core.pricing import check_paid_allowed, convert_currency, estimate_cost, get_quota_status, parse_quota
 from searchmux.core.security import check_fetch_url
 from searchmux.core.store import StateStore
-from searchmux.providers.base import BaseAdapter, detect_antibot_challenge
+from searchmux.providers.base import (
+    BaseAdapter,
+    close_unbalanced_fences,
+    detect_antibot_challenge,
+    truncate_at_boundary,
+)
 from searchmux.providers.registry import ProviderRegistry
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _ASCII_ALPHA_RE = re.compile(r"[A-Za-z]")
+_MULTI_SLASH_RE = re.compile(r"/{2,}")
+_ZH_FRESHNESS_RE = re.compile(
+    r"(今天|今日|最新|实时|价格|行情|金价|股价|天气|汇率|开盘|通知|公告|政策|发布|动态|202[5-9]年)"
+)
+_LOW_QUALITY_URL_RE = re.compile(
+    r"(?:facebook\.com/fb-answers/|/docsrc/artifact/|/cgi/docsrc/info/|big5\.[^/]+/gate/big5/)",
+    re.IGNORECASE,
+)
+
+
+def _is_zh_query(query: str, lang: str | None, region: str | None) -> bool:
+    """Return True when the search query targets Chinese content."""
+    if region and region.strip().lower() == "cn":
+        return True
+    if lang and lang.strip().lower().startswith("zh"):
+        return True
+    return bool(query and _CJK_RE.search(query))
+
+
+def _is_zh_freshness_query(query: str, recency: str | None) -> bool:
+    """Return True when a Chinese query asks for live, recent, or policy/market news."""
+    if recency:
+        return True
+    return bool(query and _ZH_FRESHNESS_RE.search(query))
 
 
 def _is_non_zh_query(query: str, lang: str | None, region: str | None) -> bool:
@@ -47,6 +78,31 @@ def _is_non_zh_query(query: str, lang: str | None, region: str | None) -> bool:
     if query:
         return not _CJK_RE.search(query) and bool(_ASCII_ALPHA_RE.search(query))
     return False
+
+
+def _search_cache_key(
+    req: SearchRequest,
+    *,
+    resolved_plan: list[tuple[str, str, bool]],
+) -> str:
+    """Build deterministic cache key incorporating query, flags, and resolved provider/mode/paid plan."""
+    payload = {
+        "q": req.query.strip(),
+        "n": req.limit,
+        "quality": req.quality.lower(),
+        "site": (req.site or "").strip().lower(),
+        "recency": (req.recency or "").strip().lower(),
+        "lang": (req.lang or "").strip().lower(),
+        "region": (req.region or "").strip().lower(),
+        "use": (req.use or "").strip().lower(),
+        "chain": [c.strip().lower() for c in (req.chain or [])],
+        "fanout": bool(req.fanout),
+        "no_key": bool(req.no_key),
+        "prefer_free": bool(req.prefer_free),
+        "opts": {str(k): str(v) for k, v in sorted(req.provider_opts.items())},
+        "plan": resolved_plan,
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
 
 def _fetch_cache_key(url: str, provider_opts: dict[str, str] | None) -> str:
@@ -130,10 +186,10 @@ def _reconcile_actual_cost(cost: CostInfo, actual: tuple[float, str] | None) -> 
 
 
 def _normalize_url(url: str) -> str:
-    """Canonical URL key stripping marketing/tracking query params, trailing slash, and fragment."""
+    """Canonical URL key stripping marketing/tracking query params, duplicate/trailing slashes, and fragment."""
     try:
         p = urlsplit(url.strip())
-        path = p.path.rstrip("/") or "/"
+        path = _MULTI_SLASH_RE.sub("/", p.path).rstrip("/") or "/"
         kept = [
             (k, v)
             for k, v in parse_qsl(p.query, keep_blank_values=False)
@@ -144,6 +200,146 @@ def _normalize_url(url: str) -> str:
         return urlunsplit((p.scheme.lower(), p.netloc.lower(), path, query, ""))
     except ValueError:
         return url.strip().lower()
+
+
+def _dedup_url_key(url: str) -> str:
+    """Stricter equivalence key ignoring http/https scheme and leading www./m. subdomain."""
+    norm = _normalize_url(url)
+    try:
+        p = urlsplit(norm)
+        host = (p.hostname or "").lower()
+        for prefix in ("www.", "m."):
+            if host.startswith(prefix) and len(host) > len(prefix) + 3:
+                host = host[len(prefix) :]
+                break
+        netloc = f"{host}:{p.port}" if p.port and p.port not in (80, 443) else host
+        scheme = "https" if p.scheme in ("http", "https") else p.scheme
+        return urlunsplit((scheme, netloc, p.path, p.query, ""))
+    except ValueError:
+        return norm
+
+
+def _url_host_key(url: str) -> str:
+    try:
+        host = (urlsplit(url.strip()).hostname or "").lower()
+        for prefix in ("www.", "m."):
+            if host.startswith(prefix) and len(host) > len(prefix) + 3:
+                return host[len(prefix) :]
+        return host
+    except ValueError:
+        return ""
+
+
+def _is_low_quality_url(url: str) -> bool:
+    return bool(url and _LOW_QUALITY_URL_RE.search(url))
+
+
+def _postprocess_search_items(
+    items: list[SearchItem],
+    *,
+    limit: int,
+    site: str | None = None,
+    max_snippet_chars: int = 0,
+    max_per_domain: int = 2,
+) -> list[SearchItem]:
+    """Deduplicate, demote obvious noise pages, diversify domains, and cap oversized snippets."""
+    deduped: list[SearchItem] = []
+    seen_keys: dict[str, int] = {}
+    for item in items:
+        key = _dedup_url_key(item.url)
+        if key in seen_keys:
+            idx = seen_keys[key]
+            deduped[idx] = _merge_search_item(deduped[idx], item)
+        else:
+            seen_keys[key] = len(deduped)
+            deduped.append(item)
+
+    # Stable partition: keep normal results ahead of low-quality SEO/artifact noise
+    clean_rows = [it for it in deduped if not _is_low_quality_url(it.url)]
+    noise_rows = [it for it in deduped if _is_low_quality_url(it.url)]
+    ordered = clean_rows + noise_rows
+
+    # Domain diversity cap (disabled when caller explicitly filters by -o site=...)
+    if not site and max_per_domain > 0 and len(ordered) > 1:
+        primary: list[SearchItem] = []
+        overflow: list[SearchItem] = []
+        domain_counts: dict[str, int] = {}
+        for it in ordered:
+            host = _url_host_key(it.url)
+            if host and domain_counts.get(host, 0) >= max_per_domain:
+                overflow.append(it)
+            else:
+                if host:
+                    domain_counts[host] = domain_counts.get(host, 0) + 1
+                primary.append(it)
+        ordered = primary + overflow
+
+    final = ordered[:limit]
+    if max_snippet_chars > 0:
+        capped: list[SearchItem] = []
+        for it in final:
+            if len(it.snippet) > max_snippet_chars:
+                capped.append(
+                    SearchItem(
+                        provider=it.provider,
+                        title=it.title,
+                        url=it.url,
+                        snippet=truncate_at_boundary(it.snippet, max_snippet_chars),
+                        published=it.published,
+                        score=it.score,
+                        via=it.via,
+                        content=it.content,
+                    )
+                )
+            else:
+                capped.append(it)
+        return capped
+    return final
+
+
+def _slice_fetch_item(
+    item: FetchItem,
+    *,
+    offset: int,
+    max_chars: int | None,
+) -> tuple[FetchItem, list[str]]:
+    """Apply view-time offset & max_chars paging without mutating cached full content."""
+    text = item.content or ""
+    total = len(text)
+    start = max(0, int(offset or 0))
+    limit = int(max_chars) if (max_chars is not None and max_chars > 0) else 0
+    if start == 0 and (limit == 0 or total <= limit):
+        return item, []
+
+    end = min(total, start + limit) if limit > 0 else total
+    sliced = text[start:end] if start < total else ""
+    if end < total:
+        sliced = close_unbalanced_fences(sliced)
+    meta = dict(item.meta) if item.meta else {}
+    upstream_total = meta.get("total_chars")
+    meta["total_chars"] = max(total, int(upstream_total)) if isinstance(upstream_total, int) else total
+    meta["offset"] = start
+    warnings: list[str] = []
+    if end < total:
+        meta["truncated"] = True
+        meta["next_offset"] = end
+        warnings.append(
+            f"{item.provider} fetch: output sliced to chars {start}..{end} of {total} "
+            f"(pass --offset {end} to read next chunk from local cache, or --max-chars 0 for full text)"
+        )
+    elif start > 0:
+        meta["truncated"] = False
+
+    return (
+        FetchItem(
+            provider=item.provider,
+            url=item.url,
+            title=item.title,
+            content=sliced,
+            meta=meta,
+        ),
+        warnings,
+    )
 
 
 def _merge_search_item(primary: SearchItem, other: SearchItem) -> SearchItem:
@@ -391,6 +587,58 @@ class SearchRouter:
                 return "anonymous", None, anon_cost
         return mode, None, cost
 
+    def _is_quota_buffer_low(self, adapter: BaseAdapter) -> bool:
+        """Return True when a keyed free pool is nearing exhaustion so auto can shift to large-pool backup."""
+        if not adapter.manifest.quota.account or adapter.manifest.quota.consume_order != "free_first":
+            return False
+        status = get_quota_status(
+            adapter.manifest,
+            store=self.store,
+            allow_paid=self.config.is_paid_allowed(adapter.id),
+        )
+        limit = status.get("limit")
+        remaining = status.get("remaining")
+        if not isinstance(limit, (int, float)) or not isinstance(remaining, (int, float)) or limit <= 0:
+            return False
+        unit = str(status.get("unit") or "").upper()
+        if unit in ("USD", "CNY"):
+            return remaining < max(1.5, limit * 0.15)
+        if limit <= 5000:
+            return remaining < max(100.0, limit * 0.05)
+        return remaining < limit * 0.05
+
+    def _smart_search_priority(
+        self,
+        adapter: BaseAdapter,
+        *,
+        is_zh: bool,
+        is_zh_fresh: bool,
+        is_non_zh: bool,
+    ) -> int:
+        """Intent-aware search priority for keyed free providers (balances relevance, freshness, and quota)."""
+        pid = adapter.id
+        low_buf = self._is_quota_buffer_low(adapter)
+        if is_zh:
+            if is_zh_fresh:
+                base = {"yuanbao": 4, "exa": 8, "keenable": 14, "tavily": 25, "anysearch": 35}.get(
+                    pid, adapter.manifest.priority
+                )
+            else:
+                base = {"exa": 6, "yuanbao": 10, "keenable": 14, "tavily": 25, "anysearch": 35}.get(
+                    pid, adapter.manifest.priority
+                )
+            if low_buf and pid in ("exa", "yuanbao"):
+                return 18 if pid == "yuanbao" else 19
+            return base
+        if is_non_zh:
+            base = {"exa": 6, "keenable": 12, "tavily": 25, "anysearch": 35, "yuanbao": 50}.get(
+                pid, adapter.manifest.priority
+            )
+            if low_buf and pid == "exa":
+                return 18
+            return base
+        return adapter.manifest.priority
+
     def _sort_auto_free_first(
         self,
         adapters: list[BaseAdapter],
@@ -404,9 +652,17 @@ class SearchRouter:
         query: str = "",
         lang: str | None = None,
         region: str | None = None,
+        recency: str | None = None,
+        provider_opts: dict[str, str] | None = None,
     ) -> list[BaseAdapter]:
-        """Order auto-mode candidates: keyed free first, then anonymous free, then allowed paid cheapest-first."""
+        """Order auto-mode candidates: intent-aware keyed free first, then anonymous free, then cheapest allowed paid."""
+        is_zh = operation == "search" and _is_zh_query(query, lang, region)
+        is_zh_fresh = is_zh and _is_zh_freshness_query(query, recency)
         demote_cn = operation == "search" and _is_non_zh_query(query, lang, region)
+        fetch_opts = provider_opts or {}
+        wants_targeted_fetch = operation == "fetch" and any(
+            k in fetch_opts for k in ("query", "prompt", "question")
+        )
         scored: list[tuple[tuple[int, int, float, int, int], BaseAdapter]] = []
         for idx, adapter in enumerate(adapters):
             provider_allow_paid = self._allow_paid_for(adapter.id, prefer_free=prefer_free, no_key=no_key)
@@ -428,7 +684,23 @@ class SearchRouter:
             elif cost.amount <= 0.0:
                 tier = 0 if mode == "keyed" else 1
                 lang_penalty = 1 if (demote_cn and adapter.manifest.region == "cn") else 0
-                rank = (tier, lang_penalty, 0.0, adapter.manifest.priority, idx)
+                if operation == "search" and tier == 0:
+                    eff_prio = self._smart_search_priority(
+                        adapter,
+                        is_zh=is_zh,
+                        is_zh_fresh=is_zh_fresh,
+                        is_non_zh=demote_cn,
+                    )
+                elif wants_targeted_fetch and tier == 0:
+                    if "prompt" in fetch_opts and adapter.id == "keenable":
+                        eff_prio = 1
+                    elif "query" in fetch_opts and adapter.id in ("tavily", "context7"):
+                        eff_prio = 2 if adapter.id == "tavily" else 3
+                    else:
+                        eff_prio = adapter.manifest.priority
+                else:
+                    eff_prio = adapter.manifest.priority
+                rank = (tier, lang_penalty, 0.0, eff_prio, idx)
             else:
                 paid_blocked = 0 if provider_allow_paid else 1
                 usd_cost = convert_currency(cost.amount, cost.currency, "USD", usd_to_cny=self.config.usd_to_cny)
@@ -451,8 +723,10 @@ class SearchRouter:
         query: str = "",
         lang: str | None = None,
         region: str | None = None,
+        recency: str | None = None,
+        provider_opts: dict[str, str] | None = None,
     ) -> list[BaseAdapter]:
-        """Apply explicit config priority/chain first, sorting any unlisted tail via keyed-first free-first."""
+        """Apply explicit config priority/chain first, sorting any unlisted tail via intent-aware free-first."""
         configured_chain = (
             self.config.default_search_chain
             if capability == "search"
@@ -471,6 +745,8 @@ class SearchRouter:
                 query=query,
                 lang=lang,
                 region=region,
+                recency=recency,
+                provider_opts=provider_opts,
             )
         explicit_set = set(explicit_order)
         head = [a for a in adapters if a.id in explicit_set]
@@ -487,6 +763,8 @@ class SearchRouter:
                 query=query,
                 lang=lang,
                 region=region,
+                recency=recency,
+                provider_opts=provider_opts,
             )
         return head + tail
 
@@ -541,10 +819,101 @@ class SearchRouter:
                 query=req.query,
                 lang=req.lang,
                 region=req.region,
+                recency=req.recency,
             )
+
+        # Short-TTL local search cache scoped to resolved active provider plan + modes
+        resolved_plan: list[tuple[str, str, bool]] = []
+        for a in adapters:
+            p_allow_paid = self._allow_paid_for(a.id, prefer_free=req.prefer_free, no_key=req.no_key)
+            p_mode, _p_skip, p_cost = self._resolve_mode_and_cost(
+                a,
+                operation="search",
+                no_key=req.no_key,
+                prefer_free=req.prefer_free,
+                allow_paid=p_allow_paid,
+                is_auto=is_auto,
+                results=req.limit,
+                quality=req.quality,
+            )
+            if p_mode is not None:
+                resolved_plan.append((a.id, p_mode, p_cost.amount > 0.0))
+        s_cache_key = _search_cache_key(req, resolved_plan=resolved_plan)
+        if not req.no_cache and not req.raw and self.config.search_cache_ttl_seconds > 0:
+            cached = self.store.get_cached_search(s_cache_key)
+            if cached is not None:
+                c_payload = cached["payload"]
+                raw_items = c_payload.get("results") or []
+                c_items = [
+                    SearchItem(
+                        provider=str(it.get("provider") or cached["provider"]),
+                        title=str(it.get("title") or ""),
+                        url=str(it.get("url") or ""),
+                        snippet=str(it.get("snippet") or ""),
+                        published=it.get("published"),
+                        score=it.get("score"),
+                        via=it.get("via"),
+                        content=it.get("content"),
+                    )
+                    for it in raw_items
+                    if isinstance(it, dict)
+                ]
+                return SearchResponse(
+                    ok=True,
+                    provider=cached["provider"],
+                    mode="cached",
+                    latency_ms=0,
+                    cost=CostInfo(0.0, "USD", estimated=False),
+                    cached=True,
+                    attempts=[AttemptRecord(provider=cached["provider"], outcome="cache_hit")],
+                    results=c_items,
+                    meta=c_payload.get("meta"),
+                    warnings=warnings,
+                    exit_code=ExitCode.OK if c_items else ExitCode.EMPTY,
+                )
+
         if req.fanout and not is_pin and len(adapters) > 1:
-            return self._search_fanout(req, adapters, warnings, is_auto=is_auto)
-        return self._search_single_chain(req, adapters, is_pin=is_pin, is_auto=is_auto, warnings=warnings)
+            resp = self._search_fanout(req, adapters, warnings, is_auto=is_auto)
+        else:
+            resp = self._search_single_chain(req, adapters, is_pin=is_pin, is_auto=is_auto, warnings=warnings)
+
+        # Only cache clean responses (no degraded fallback errors) so outages still trip circuit breakers
+        has_error_attempt = any(a.outcome.startswith("error:") for a in resp.attempts)
+        if (
+            resp.ok
+            and resp.results
+            and not has_error_attempt
+            and not req.raw
+            and not req.no_cache
+            and self.config.search_cache_ttl_seconds > 0
+            and resp.provider
+        ):
+            self.store.put_cached_search(
+                cache_key=s_cache_key,
+                provider=resp.provider,
+                mode=resp.mode or "keyed",
+                payload={
+                    "results": [r.to_dict() for r in resp.results],
+                    "meta": resp.meta,
+                },
+                ttl_seconds=self.config.search_cache_ttl_seconds,
+            )
+        return resp
+
+    def _effective_snippet_cap(self, req: SearchRequest) -> int:
+        """Resolve quality-tiered snippet length cap (fast=400, balanced=700, deep=uncapped)."""
+        q = req.quality.lower()
+        if req.raw or q == "deep":
+            return 0
+        opts = {k.lower(): v for k, v in req.provider_opts.items()}
+        if "snippet_max_length" in opts or "needcontent" in opts or "contents" in opts or "tag" in opts:
+            return 0
+        base = self.config.default_snippet_max_chars
+        if base <= 0:
+            return 0
+        if q == "fast":
+            return min(base, 400)
+        return base
 
     def _search_single_chain(
         self,
@@ -567,7 +936,7 @@ class SearchRouter:
 
         for adapter in adapters:
             pid = adapter.id
-            if not is_pin and self.store.is_circuit_open(pid, channel):
+            if not is_pin and self.store.is_circuit_open(pid, channel, op_kind="search"):
                 attempts.append(AttemptRecord(provider=pid, outcome="skipped:circuit_open"))
                 warnings.append(f"{pid}: skipped (circuit breaker open)")
                 continue
@@ -645,6 +1014,7 @@ class SearchRouter:
                     provider=pid,
                     channel=channel,
                     ok=True,
+                    op_kind="search",
                     threshold=self.config.circuit_breaker_threshold,
                     open_seconds=self.config.circuit_breaker_seconds,
                 )
@@ -684,6 +1054,13 @@ class SearchRouter:
                         first_empty = resp
                     continue
 
+                if pid != "context7":
+                    items = _postprocess_search_items(
+                        items,
+                        limit=req.limit,
+                        site=req.site,
+                        max_snippet_chars=self._effective_snippet_cap(req),
+                    )
                 self.store.record_url_origins(
                     [(_normalize_url(it.url), pid) for it in items if it.url]
                 )
@@ -728,13 +1105,15 @@ class SearchRouter:
                 )
                 if exc.fallback_eligible:
                     had_transient_error = True
-                    self.store.record_call_outcome(
-                        provider=pid,
-                        channel=channel,
-                        ok=False,
-                        threshold=self.config.circuit_breaker_threshold,
-                        open_seconds=self.config.circuit_breaker_seconds,
-                    )
+                    if exc.circuit_breaker_eligible:
+                        self.store.record_call_outcome(
+                            provider=pid,
+                            channel=channel,
+                            ok=False,
+                            op_kind="search",
+                            threshold=self.config.circuit_breaker_threshold,
+                            open_seconds=self.config.circuit_breaker_seconds,
+                        )
 
                 if not exc.fallback_eligible:
                     if is_auto and exc.kind in (ErrorKind.AUTH_ERROR, ErrorKind.BALANCE_ERROR):
@@ -813,7 +1192,7 @@ class SearchRouter:
 
         for adapter in adapters:
             pid = adapter.id
-            if self.store.is_circuit_open(pid, channel):
+            if self.store.is_circuit_open(pid, channel, op_kind="search"):
                 attempts.append(AttemptRecord(provider=pid, outcome="skipped:circuit_open"))
                 continue
             provider_allow_paid = self._allow_paid_for(pid, prefer_free=req.prefer_free, no_key=req.no_key)
@@ -856,7 +1235,7 @@ class SearchRouter:
                 exit_code=ExitCode.PAID_DISABLED if has_paid_skip else ExitCode.AUTH_OR_BALANCE,
             )
 
-        def _run_one(item: tuple[BaseAdapter, str, CostInfo]) -> dict[str, Any]:
+        def _run_one(provider_idx: int, item: tuple[BaseAdapter, str, CostInfo], out_q: queue.Queue[dict[str, Any]]) -> None:
             adapter, mode, cost = item
             call_start = time.monotonic()
             timeout = budget_timer.bounded_timeout(adapter.manifest.timeouts.search)
@@ -864,31 +1243,96 @@ class SearchRouter:
                 rows, w = adapter.search(req, mode=mode, timeout=timeout, client_factory=self.client_factory)
                 meta = adapter.pop_last_meta()
                 actual_cost = adapter.pop_last_actual_cost()
-                return {
-                    "ok": True,
-                    "adapter": adapter,
-                    "mode": mode,
-                    "cost": _reconcile_actual_cost(cost, actual_cost),
-                    "rows": rows,
-                    "meta": meta,
-                    "warnings": w,
-                    "latency_ms": int((time.monotonic() - call_start) * 1000),
-                }
+                out_q.put(
+                    {
+                        "idx": provider_idx,
+                        "ok": True,
+                        "adapter": adapter,
+                        "mode": mode,
+                        "cost": _reconcile_actual_cost(cost, actual_cost),
+                        "rows": rows,
+                        "meta": meta,
+                        "warnings": w,
+                        "latency_ms": int((time.monotonic() - call_start) * 1000),
+                    }
+                )
             except ProviderError as exc:
-                return {
-                    "ok": False,
-                    "adapter": adapter,
-                    "mode": mode,
-                    "cost": cost,
-                    "error": exc,
-                    "latency_ms": int((time.monotonic() - call_start) * 1000),
-                }
+                out_q.put(
+                    {
+                        "idx": provider_idx,
+                        "ok": False,
+                        "adapter": adapter,
+                        "mode": mode,
+                        "cost": cost,
+                        "error": exc,
+                        "latency_ms": int((time.monotonic() - call_start) * 1000),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                out_q.put(
+                    {
+                        "idx": provider_idx,
+                        "ok": False,
+                        "adapter": adapter,
+                        "mode": mode,
+                        "cost": cost,
+                        "error": ProviderError(
+                            f"{adapter.id} search: {exc}",
+                            kind=ErrorKind.UPSTREAM_ERROR,
+                            provider=adapter.id,
+                        ),
+                        "latency_ms": int((time.monotonic() - call_start) * 1000),
+                    }
+                )
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(plan)) as pool:
-            outcomes = list(pool.map(_run_one, plan))
+        # Use daemon threads so soft-deadline stragglers never block CLI exit
+        out_q: queue.Queue[dict[str, Any]] = queue.Queue()
+        for idx, item in enumerate(plan):
+            t = threading.Thread(target=_run_one, args=(idx, item, out_q), name=f"searchmux-fanout-{item[0].id}", daemon=True)
+            t.start()
 
-        # RRF (k=60) + round-robin rank interleave so multiple providers contribute fairly before [:limit]
-        rrf_k = 60
+        outcomes_by_idx: dict[int, dict[str, Any]] = {}
+        soft_deadline = float(self.config.fanout_soft_deadline_seconds)
+        quorum = min(2, len(plan))
+        fanout_started = time.monotonic()
+
+        while len(outcomes_by_idx) < len(plan):
+            elapsed = time.monotonic() - fanout_started
+            ok_so_far = sum(1 for r in outcomes_by_idx.values() if r["ok"])
+            if ok_so_far >= quorum and elapsed >= soft_deadline:
+                break
+            if budget_timer.expired():
+                break
+            if ok_so_far >= quorum:
+                wait_for = max(0.05, min(soft_deadline - elapsed, budget_timer.remaining()))
+            else:
+                wait_for = max(0.05, min(0.5, budget_timer.remaining()))
+            try:
+                res_item = out_q.get(timeout=wait_for)
+                outcomes_by_idx[int(res_item["idx"])] = res_item
+            except queue.Empty:
+                continue
+
+        # Drain any outcomes that arrived just before cutoff
+        while True:
+            try:
+                res_item = out_q.get_nowait()
+                outcomes_by_idx[int(res_item["idx"])] = res_item
+            except queue.Empty:
+                break
+
+        # Weighted RRF (k=20 with tight weights so rank #1 of any engine beats rank #3 of another,
+        # while ties & overlaps still favor higher-authority engines)
+        is_zh = _is_zh_query(req.query, req.lang, req.region)
+        rrf_weights = {
+            "exa": 1.06,
+            "yuanbao": 1.04 if is_zh else 0.96,
+            "keenable": 1.0,
+            "tavily": 1.0,
+            "anysearch": 0.98,
+            "deepseek": 1.03,
+        }
+        rrf_k = 20
         url_entries: dict[str, dict[str, Any]] = {}
         ok_providers: list[str] = []
         mode_by_provider: dict[str, str] = {}
@@ -898,18 +1342,31 @@ class SearchRouter:
         provider_metas: dict[str, dict[str, Any]] = {}
         origin_entries: list[tuple[str, str]] = []
 
-        for provider_idx, res in enumerate(outcomes):
-            adapter: BaseAdapter = res["adapter"]
+        for provider_idx, (adapter, mode, cost) in enumerate(plan):
             pid = adapter.id
-            mode = res["mode"]
-            cost: CostInfo = res["cost"]
+            if provider_idx not in outcomes_by_idx:
+                attempts.append(
+                    AttemptRecord(
+                        provider=pid,
+                        outcome="skipped:soft_deadline",
+                        mode=mode,
+                        latency_ms=budget_timer.elapsed_ms(),
+                    )
+                )
+                warnings.append(
+                    f"{pid}: still running after {soft_deadline:.1f}s soft deadline; fused {len(outcomes_by_idx)}/{len(plan)} faster provider(s)"
+                )
+                continue
+
+            res = outcomes_by_idx[provider_idx]
+            cost = res["cost"]
             latency_ms = res["latency_ms"]
             if res["ok"]:
                 rows: list[SearchItem] = res["rows"]
                 warnings.extend(res["warnings"])
                 if isinstance(res.get("meta"), dict) and res["meta"]:
                     provider_metas[pid] = res["meta"]
-                self.store.record_call_outcome(provider=pid, channel=channel, ok=True)
+                self.store.record_call_outcome(provider=pid, channel=channel, ok=True, op_kind="search")
                 self.store.record_usage(
                     provider=pid,
                     op="search",
@@ -936,23 +1393,25 @@ class SearchRouter:
                         latency_ms=latency_ms,
                     )
                 )
+                weight = rrf_weights.get(pid, 1.0)
                 seen_in_provider: set[str] = set()
                 for rank, row in enumerate(rows):
-                    key = _normalize_url(row.url)
-                    if key in seen_in_provider:
+                    dedup_key = _dedup_url_key(row.url)
+                    if dedup_key in seen_in_provider:
                         continue
-                    seen_in_provider.add(key)
-                    origin_entries.append((key, pid))
-                    contrib = 1.0 / (rrf_k + rank + 1)
-                    if key not in url_entries:
-                        url_entries[key] = {
+                    seen_in_provider.add(dedup_key)
+                    origin_entries.append((_normalize_url(row.url), pid))
+                    noise_mult = 0.45 if _is_low_quality_url(row.url) else 1.0
+                    contrib = (weight * noise_mult) / (rrf_k + rank + 1)
+                    if dedup_key not in url_entries:
+                        url_entries[dedup_key] = {
                             "item": row,
                             "rrf": contrib,
                             "best_rank": rank,
                             "provider_idx": provider_idx,
                         }
                     else:
-                        entry = url_entries[key]
+                        entry = url_entries[dedup_key]
                         entry["rrf"] += contrib
                         entry["item"] = _merge_search_item(entry["item"], row)
                         if rank < entry["best_rank"]:
@@ -971,11 +1430,12 @@ class SearchRouter:
                     quota_unit=cost.quota_unit,
                     target=req.query,
                 )
-                if exc.fallback_eligible:
+                if exc.circuit_breaker_eligible:
                     self.store.record_call_outcome(
                         provider=pid,
                         channel=channel,
                         ok=False,
+                        op_kind="search",
                         threshold=self.config.circuit_breaker_threshold,
                         open_seconds=self.config.circuit_breaker_seconds,
                     )
@@ -1010,7 +1470,12 @@ class SearchRouter:
             url_entries.values(),
             key=lambda e: (-e["rrf"], e["best_rank"], e["provider_idx"]),
         )
-        final_rows = [e["item"] for e in ranked_entries[: req.limit]]
+        final_rows = _postprocess_search_items(
+            [e["item"] for e in ranked_entries],
+            limit=req.limit,
+            site=req.site,
+            max_snippet_chars=self._effective_snippet_cap(req),
+        )
 
         out_currency = next(iter(currencies)) if len(currencies) == 1 else budget_currency
         total_cost = sum(
@@ -1077,6 +1542,7 @@ class SearchRouter:
                 no_key=req.no_key,
                 prefer_free=req.prefer_free,
                 pages=1,
+                provider_opts=req.provider_opts,
             )
             origins = self.store.get_url_origins(_normalize_url(url))
             adapters = self._promote_origin_adapters(adapters, origins, capability="fetch")
@@ -1098,11 +1564,29 @@ class SearchRouter:
                     exit_code=ExitCode.ALL_FAILED,
                 )
 
+        effective_max_chars = (
+            None
+            if req.raw
+            else (req.max_chars if req.max_chars is not None else self.config.default_fetch_max_chars)
+        )
+
         # Check URL+options-scoped fetch cache first unless --no-cache or --raw
         cache_key = _fetch_cache_key(url, req.provider_opts)
         if not req.no_cache and not req.raw:
             cached = self.store.get_cached_fetch(url, cache_key=cache_key)
             if cached is not None and (not req.use or cached.provider == req.use.strip().lower()):
+                cached_item = FetchItem(
+                    provider=cached.provider,
+                    url=cached.url,
+                    title=cached.title,
+                    content=cached.content,
+                    meta=cached.meta,
+                )
+                sliced_item, slice_warnings = _slice_fetch_item(
+                    cached_item,
+                    offset=req.offset,
+                    max_chars=effective_max_chars,
+                )
                 return FetchResponse(
                     ok=True,
                     provider=cached.provider,
@@ -1111,13 +1595,8 @@ class SearchRouter:
                     cached=True,
                     cost=CostInfo(0.0, "USD", estimated=False),
                     attempts=[AttemptRecord(provider=cached.provider, outcome="cache_hit")],
-                    result=FetchItem(
-                        provider=cached.provider,
-                        url=cached.url,
-                        title=cached.title,
-                        content=cached.content,
-                        meta=cached.meta,
-                    ),
+                    result=sliced_item,
+                    warnings=warnings + slice_warnings,
                     exit_code=ExitCode.OK,
                 )
 
@@ -1128,11 +1607,13 @@ class SearchRouter:
         had_auth_skip = False
         had_auth_error = False
         had_transient_error = False
+        policy_rejected_count = 0
+        best_policy_error: str | None = None
         last_error: str | None = None
 
         for adapter in adapters:
             pid = adapter.id
-            if not is_pin and self.store.is_circuit_open(pid, channel):
+            if not is_pin and self.store.is_circuit_open(pid, channel, op_kind="fetch"):
                 attempts.append(AttemptRecord(provider=pid, outcome="skipped:circuit_open"))
                 warnings.append(f"{pid}: skipped (circuit breaker open)")
                 continue
@@ -1239,7 +1720,7 @@ class SearchRouter:
                             provider=pid,
                         )
 
-                self.store.record_call_outcome(provider=pid, channel=channel, ok=True)
+                self.store.record_call_outcome(provider=pid, channel=channel, ok=True, op_kind="fetch")
                 self.store.record_usage(
                     provider=pid,
                     op="fetch",
@@ -1263,6 +1744,12 @@ class SearchRouter:
                     cache_key=cache_key,
                     meta=raw_item.meta,
                 )
+                view_item, slice_warnings = _slice_fetch_item(
+                    raw_item,
+                    offset=req.offset,
+                    max_chars=effective_max_chars,
+                )
+                warnings.extend(slice_warnings)
                 attempts.append(AttemptRecord(provider=pid, outcome="ok", mode=mode, latency_ms=call_ms))
                 raw_payload = adapter.pop_last_raw() if req.raw else None
                 return FetchResponse(
@@ -1273,7 +1760,7 @@ class SearchRouter:
                     cached=False,
                     cost=cost,
                     attempts=attempts,
-                    result=raw_item,
+                    result=view_item,
                     raw=raw_payload,
                     warnings=warnings,
                     exit_code=ExitCode.OK,
@@ -1304,13 +1791,15 @@ class SearchRouter:
                 )
                 if exc.fallback_eligible:
                     had_transient_error = True
-                    self.store.record_call_outcome(
-                        provider=pid,
-                        channel=channel,
-                        ok=False,
-                        threshold=self.config.circuit_breaker_threshold,
-                        open_seconds=self.config.circuit_breaker_seconds,
-                    )
+                    if exc.circuit_breaker_eligible:
+                        self.store.record_call_outcome(
+                            provider=pid,
+                            channel=channel,
+                            ok=False,
+                            op_kind="fetch",
+                            threshold=self.config.circuit_breaker_threshold,
+                            open_seconds=self.config.circuit_breaker_seconds,
+                        )
                 if not exc.fallback_eligible:
                     if is_auto and exc.kind in (ErrorKind.AUTH_ERROR, ErrorKind.BALANCE_ERROR):
                         had_auth_error = True
@@ -1339,6 +1828,16 @@ class SearchRouter:
                         error=exc.message,
                         exit_code=ExitCode.ALL_FAILED,
                     )
+                if exc.kind == ErrorKind.POLICY_REJECTED:
+                    policy_rejected_count += 1
+                    if best_policy_error is None:
+                        best_policy_error = exc.message
+                    low_msg = exc.message.lower()
+                    if is_auto and ("page_not_found" in low_msg or policy_rejected_count >= 2):
+                        warnings.append(
+                            f"fetch short-circuited after {policy_rejected_count} target-page rejection(s) to avoid slow retries"
+                        )
+                        break
 
         if had_auth_error and not had_transient_error:
             exit_code = ExitCode.AUTH_OR_BALANCE
@@ -1351,7 +1850,7 @@ class SearchRouter:
             err = "No configured fetch providers available"
         else:
             exit_code = ExitCode.ALL_FAILED
-            err = last_error or "All fetch providers failed"
+            err = best_policy_error or last_error or "All fetch providers failed"
 
         return FetchResponse(
             ok=False,
@@ -1389,12 +1888,30 @@ class SearchRouter:
         responses: dict[str, FetchResponse] = {}
         pending: list[str] = []
 
+        effective_max_chars = (
+            None
+            if template.raw
+            else (template.max_chars if template.max_chars is not None else self.config.default_fetch_max_chars)
+        )
+
         # 1. Serve cached URLs first (unless --no-cache or --raw)
         for u in cleaned_urls:
             if not template.no_cache and not template.raw:
                 c_key = _fetch_cache_key(u, template.provider_opts)
                 cached = self.store.get_cached_fetch(u, cache_key=c_key)
                 if cached is not None and (not template.use or cached.provider == template.use.strip().lower()):
+                    cached_item = FetchItem(
+                        provider=cached.provider,
+                        url=cached.url,
+                        title=cached.title,
+                        content=cached.content,
+                        meta=cached.meta,
+                    )
+                    sliced_item, slice_warnings = _slice_fetch_item(
+                        cached_item,
+                        offset=template.offset,
+                        max_chars=effective_max_chars,
+                    )
                     responses[u] = FetchResponse(
                         ok=True,
                         provider=cached.provider,
@@ -1403,13 +1920,8 @@ class SearchRouter:
                         cached=True,
                         cost=CostInfo(0.0, "USD", estimated=False),
                         attempts=[AttemptRecord(provider=cached.provider, outcome="cache_hit")],
-                        result=FetchItem(
-                            provider=cached.provider,
-                            url=cached.url,
-                            title=cached.title,
-                            content=cached.content,
-                            meta=cached.meta,
-                        ),
+                        result=sliced_item,
+                        warnings=slice_warnings,
                         exit_code=ExitCode.OK,
                     )
                     continue
@@ -1445,7 +1957,7 @@ class SearchRouter:
                 prefer_free=template.prefer_free,
                 no_key=template.no_key,
             )
-            if not is_pin and self.store.is_circuit_open(candidate.id, channel):
+            if not is_pin and self.store.is_circuit_open(candidate.id, channel, op_kind="fetch"):
                 return target_urls, None
             mode, _skip_reason, batch_cost = self._resolve_mode_and_cost(
                 candidate,
@@ -1496,6 +2008,8 @@ class SearchRouter:
                 no_cache=template.no_cache,
                 allow_private=template.allow_private,
                 raw=template.raw,
+                max_chars=template.max_chars,
+                offset=template.offset,
             )
             try:
                 ok_map, err_map, b_warnings = candidate.fetch_batch(
@@ -1513,6 +2027,7 @@ class SearchRouter:
                         provider=candidate.id,
                         channel=channel,
                         ok=True,
+                        op_kind="fetch",
                         threshold=self.config.circuit_breaker_threshold,
                         open_seconds=self.config.circuit_breaker_seconds,
                     )
@@ -1604,6 +2119,11 @@ class SearchRouter:
                             cache_key=_fetch_cache_key(u, template.provider_opts),
                             meta=raw_item.meta,
                         )
+                        view_item, slice_warnings = _slice_fetch_item(
+                            raw_item,
+                            offset=template.offset,
+                            max_chars=effective_max_chars,
+                        )
                         responses[u] = FetchResponse(
                             ok=True,
                             provider=candidate.id,
@@ -1612,7 +2132,8 @@ class SearchRouter:
                             cached=False,
                             cost=CostInfo(per_url_cost, batch_cost.currency, batch_cost.estimated),
                             attempts=[AttemptRecord(provider=candidate.id, outcome="ok:batch", mode=mode, latency_ms=call_ms)],
-                            result=raw_item,
+                            result=view_item,
+                            warnings=slice_warnings,
                             exit_code=ExitCode.OK,
                         )
                     elif is_pin:
@@ -1644,11 +2165,12 @@ class SearchRouter:
                     quota_unit=batch_cost.quota_unit,
                     target=f"batch:{len(target_urls)}",
                 )
-                if exc.fallback_eligible:
+                if exc.circuit_breaker_eligible:
                     self.store.record_call_outcome(
                         provider=candidate.id,
                         channel=channel,
                         ok=False,
+                        op_kind="fetch",
                         threshold=self.config.circuit_breaker_threshold,
                         open_seconds=self.config.circuit_breaker_seconds,
                     )
@@ -1693,7 +2215,7 @@ class SearchRouter:
                         a = self.registry.get(pid)
                         if a is None or not a.manifest.supports("fetch"):
                             continue
-                        if self.store.is_circuit_open(pid, channel):
+                        if self.store.is_circuit_open(pid, channel, op_kind="fetch"):
                             continue
                         p_allow_paid = self._allow_paid_for(
                             pid,
@@ -1753,7 +2275,7 @@ class SearchRouter:
                         pages=len(pending),
                     )
                     if (
-                        not self.store.is_circuit_open(candidate.id, channel)
+                        not self.store.is_circuit_open(candidate.id, channel, op_kind="fetch")
                         and c_mode is not None
                         and (c_cost.amount <= 0.0 or (candidate_allow_paid and not template.prefer_free))
                     ):
@@ -1788,6 +2310,8 @@ class SearchRouter:
                 no_cache=template.no_cache,
                 allow_private=template.allow_private,
                 raw=template.raw,
+                max_chars=template.max_chars,
+                offset=template.offset,
             )
             excluded = frozenset(failed_set) if (failed_set and not template.use) else None
             return u, self.fetch(sub_req, _exclude_providers=excluded)
