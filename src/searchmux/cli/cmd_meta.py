@@ -9,7 +9,7 @@ from searchmux.cli.context import RuntimeContext
 from searchmux.cli.output import emit_error, emit_json
 from searchmux.core.doctor import run_doctor
 from searchmux.core.models import ExitCode
-from searchmux.core.pricing import quota_unit_for_manifest
+from searchmux.core.pricing import get_quota_status, quota_unit_for_manifest
 
 GUIDE_TEXT = """\
 searchmux — 2-primitive search/fetch CLI (stdout=JSON, stderr=warnings)
@@ -74,6 +74,12 @@ def handle_providers(args: argparse.Namespace, ctx: RuntimeContext) -> None:
         provider_priority=ctx.config.provider_priority,
         enabled_only=args.enabled_only,
         health_lookup=_health,
+        allow_paid_lookup=ctx.config.is_paid_allowed,
+        quota_lookup=lambda m: get_quota_status(
+            m,
+            store=ctx.store,
+            allow_paid=ctx.config.is_paid_allowed(m.id),
+        ),
     )
     emit_json(
         {"ok": True, "count": len(items), "providers": items},
@@ -87,9 +93,21 @@ def handle_usage(args: argparse.Namespace, ctx: RuntimeContext) -> None:
     for row in rows:
         pid = str(row.get("provider") or "")
         adapter = ctx.registry.get(pid)
-        row["quota_unit"] = quota_unit_for_manifest(adapter.manifest) if adapter else "request"
+        stored_unit = str(row.get("quota_unit") or "").strip()
+        row["quota_unit"] = stored_unit or (quota_unit_for_manifest(adapter.manifest) if adapter else "request")
+
+    quotas = []
+    if args.provider:
+        adapter = ctx.registry.get(args.provider)
+        manifests = [adapter.manifest] if adapter else []
+    else:
+        manifests = ctx.registry.all_manifests()
+    for m in manifests:
+        q = get_quota_status(m, store=ctx.store, allow_paid=ctx.config.is_paid_allowed(m.id))
+        quotas.append({"provider": m.id, "currency": m.pricing.currency, **q})
+
     emit_json(
-        {"ok": True, "days": args.days, "provider": args.provider, "usage": rows},
+        {"ok": True, "days": args.days, "provider": args.provider, "usage": rows, "quotas": quotas},
         exit_code=ExitCode.OK,
         secret_values=ctx.secret_values,
     )

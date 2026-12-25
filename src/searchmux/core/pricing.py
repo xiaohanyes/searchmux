@@ -1,38 +1,58 @@
-"""4-term cost estimation formula and pre-flight paid-call gate."""
+"""4-term cost estimation formula, native-currency/count quota tracking, and pre-flight paid-call gate."""
 
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from searchmux.core.models import CostInfo, PaidNotAllowedError
 from searchmux.core.store import StateStore
 from searchmux.providers.manifest import PricingTier, ProviderManifest
 
-_COUNT_QUOTA_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*/\s*(day|month)\s*$", re.IGNORECASE)
+_COUNT_QUOTA_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(?:(?:credits?|cr|requests?|req|calls?)\s*)?/\s*(day|d|month|mo)\s*$",
+    re.IGNORECASE,
+)
 _CURRENCY_QUOTA_RE = re.compile(
-    r"^\s*(?:(\$)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(USD|CNY))\s*/\s*(day|month)\s*$",
+    r"^\s*(?:([\$¥￥])\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(USD|CNY|RMB|\$|¥|￥))\s*/\s*(day|d|month|mo)\s*$",
     re.IGNORECASE,
 )
 
 
+def _normalize_period(raw: str) -> str:
+    p = raw.strip().lower()
+    return "day" if p in ("day", "d") else "month"
+
+
+def _normalize_currency(raw: str) -> str:
+    c = raw.strip().upper()
+    if c in ("$", "USD"):
+        return "USD"
+    if c in ("¥", "￥", "CNY", "RMB"):
+        return "CNY"
+    return c
+
+
 def parse_quota_spec(spec: str) -> tuple[float, str, str | None] | None:
-    """Parse count/credit quotas ('1000/month') or currency credit pools ('10 USD/month', '$10/month').
+    """Parse count/credit quotas ('1000/day', '100000/month') or currency pools ('10 USD/month', '¥20/day').
 
     Returns (limit_value, period, currency_or_none).
     """
-    text = spec or ""
+    text = (spec or "").strip()
+    if not text:
+        return None
     cm = _CURRENCY_QUOTA_RE.match(text)
     if cm:
-        if cm.group(1) == "$":
+        if cm.group(1):
+            currency = _normalize_currency(cm.group(1))
             amount = float(cm.group(2))
-            currency = "USD"
         else:
             amount = float(cm.group(3))
-            currency = cm.group(4).upper()
-        return amount, cm.group(5).lower(), currency
+            currency = _normalize_currency(cm.group(4))
+        return amount, _normalize_period(cm.group(5)), currency
     m = _COUNT_QUOTA_RE.match(text)
     if m:
-        return float(m.group(1)), m.group(2).lower(), None
+        return float(m.group(1)), _normalize_period(m.group(2)), None
     return None
 
 
@@ -45,12 +65,90 @@ def parse_quota(spec: str) -> tuple[float, str] | None:
 
 
 def quota_unit_for_manifest(manifest: ProviderManifest) -> str:
-    """Return human-readable unit for ledger `quota_units` (e.g. 'USD', 'credit', or 'request')."""
+    """Return human-readable unit for ledger `quota_units` (e.g. 'USD', 'CNY', 'credit', or 'request')."""
     if manifest.quota.account:
         parsed = parse_quota_spec(manifest.quota.account)
         if parsed is not None and parsed[2] is not None:
             return parsed[2]
     return manifest.pricing.unit or "request"
+
+
+def legacy_quota_unit_for_manifest(manifest: ProviderManifest) -> str:
+    """Return the built-in manifest's default unit for interpreting legacy ledger rows with empty quota_unit."""
+    if manifest.quota.default_account:
+        parsed = parse_quota_spec(manifest.quota.default_account)
+        if parsed is not None and parsed[2] is not None:
+            return parsed[2]
+    return manifest.pricing.unit or "request"
+
+
+def quota_config_warning(manifest: ProviderManifest) -> str | None:
+    """Return a human-readable warning if `manifest.quota.account` is malformed or currency-mismatched."""
+    spec = (manifest.quota.account or "").strip()
+    if not spec:
+        return None
+    parsed = parse_quota_spec(spec)
+    if parsed is None:
+        return (
+            f"{manifest.id}: invalid free_quota '{spec}' "
+            "(expected e.g. '1000/day', '2000/month', '10 USD/month', or '50 CNY/month')"
+        )
+    _limit, _period, quota_currency = parsed
+    if quota_currency is not None and quota_currency != manifest.pricing.currency.upper():
+        return (
+            f"{manifest.id}: free_quota currency '{quota_currency}' does not match provider billing currency "
+            f"'{manifest.pricing.currency.upper()}' (no FX conversion applied; set quota in {manifest.pricing.currency.upper()} or by count)"
+        )
+    return None
+
+
+def get_quota_status(
+    manifest: ProviderManifest,
+    *,
+    store: StateStore | None,
+    allow_paid: bool,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Return current-period quota status (period, unit/currency, limit, used, remaining, allow_paid)."""
+    spec = (manifest.quota.account or "").strip()
+    parsed = parse_quota_spec(spec) if spec else None
+    unit = quota_unit_for_manifest(manifest)
+    warning = quota_config_warning(manifest)
+
+    status: dict[str, Any] = {
+        "anonymous": manifest.quota.anonymous or None,
+        "account": spec or None,
+        "consume_order": manifest.quota.consume_order,
+        "period": None,
+        "unit": unit,
+        "limit": None,
+        "used": None,
+        "remaining": None,
+        "allow_paid": allow_paid,
+    }
+    if parsed is not None and warning is None:
+        limit_units, period, quota_currency = parsed
+        effective_unit = quota_currency or (manifest.pricing.unit or "request")
+        used_units = (
+            store.sum_recent_quota_units(
+                manifest.id,
+                period=period,
+                mode="keyed",
+                quota_unit=effective_unit,
+                include_legacy_empty=(effective_unit == legacy_quota_unit_for_manifest(manifest)),
+                now=now,
+            )
+            if store is not None
+            else 0.0
+        )
+        status["period"] = period
+        status["unit"] = effective_unit
+        status["limit"] = round(limit_units, 6)
+        status["used"] = round(used_units, 6)
+        status["remaining"] = round(max(0.0, limit_units - used_units), 6)
+    if warning:
+        status["warning"] = warning
+    return status
 
 
 def compute_tier_cost(
@@ -111,7 +209,7 @@ def estimate_cost(
     store: StateStore | None = None,
     now: float | None = None,
 ) -> CostInfo:
-    """Estimate out-of-pocket cost before making an HTTP request."""
+    """Estimate out-of-pocket cost before making an HTTP request (no FX conversion on quotas)."""
     pricing = manifest.pricing
     if operation == "search":
         tier = pricing.search
@@ -135,6 +233,7 @@ def estimate_cost(
         pages=pages,
         quality=quality,
     )
+    default_unit = pricing.unit or "request"
 
     if mode == "anonymous" and pricing.anonymous_free:
         return CostInfo(
@@ -143,20 +242,41 @@ def estimate_cost(
             estimated=True,
             catalog_amount=catalog,
             quota_units=units,
+            quota_unit=default_unit,
         )
 
-    # Check account free quota (count/credit units OR currency credit pool like '10 USD/month')
+    # Check account free quota (count/credit units OR native-currency pool like '10 USD/month' / '50 CNY/month')
     if mode == "keyed" and manifest.quota.account and manifest.quota.consume_order == "free_first":
         parsed = parse_quota_spec(manifest.quota.account)
         if parsed is not None:
             limit_units, period, quota_currency = parsed
-            effective_units = (
-                round(convert_currency(catalog, pricing.currency, quota_currency), 6)
-                if quota_currency is not None
-                else units
-            )
+            if quota_currency is not None:
+                # Match native billing currency directly with zero exchange-rate conversion.
+                # If mismatched, fail safe (do not treat as free).
+                if quota_currency != pricing.currency.upper():
+                    return CostInfo(
+                        amount=catalog,
+                        currency=pricing.currency,
+                        estimated=True,
+                        catalog_amount=catalog,
+                        quota_units=units,
+                        quota_unit=default_unit,
+                    )
+                effective_units = round(catalog, 6)
+                effective_unit = quota_currency
+            else:
+                effective_units = units
+                effective_unit = default_unit
+
             used_units = (
-                store.sum_recent_quota_units(manifest.id, period=period, mode="keyed", now=now)
+                store.sum_recent_quota_units(
+                    manifest.id,
+                    period=period,
+                    mode="keyed",
+                    quota_unit=effective_unit,
+                    include_legacy_empty=(effective_unit == legacy_quota_unit_for_manifest(manifest)),
+                    now=now,
+                )
                 if store
                 else 0.0
             )
@@ -167,6 +287,7 @@ def estimate_cost(
                     estimated=True,
                     catalog_amount=catalog,
                     quota_units=effective_units,
+                    quota_unit=effective_unit,
                 )
             return CostInfo(
                 amount=catalog,
@@ -174,6 +295,7 @@ def estimate_cost(
                 estimated=True,
                 catalog_amount=catalog,
                 quota_units=effective_units,
+                quota_unit=effective_unit,
             )
 
     return CostInfo(
@@ -182,6 +304,7 @@ def estimate_cost(
         estimated=True,
         catalog_amount=catalog,
         quota_units=units,
+        quota_unit=default_unit,
     )
 
 
@@ -204,7 +327,7 @@ def check_paid_allowed(
     allow_paid: bool,
     free_only: bool = False,
 ) -> None:
-    """Reject paid calls pre-flight unless allowed by config.toml (`allow_paid = true`) and not `--free`."""
+    """Reject paid calls pre-flight unless allowed by config.toml (`allow_paid` or `[providers.<id>].allow_paid`) and not `--free`."""
     if cost.amount <= 0.0:
         return
     if free_only:
@@ -216,7 +339,7 @@ def check_paid_allowed(
     if not allow_paid:
         raise PaidNotAllowedError(
             f"{provider}: paid call ({cost.amount:.6g} {cost.currency}) blocked "
-            "(set allow_paid = true in config.toml to enable paid providers)",
+            f"(set [providers.{provider}].allow_paid = true or allow_paid = true in config.toml)",
             provider=provider,
             cost=cost,
         )

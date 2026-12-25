@@ -44,7 +44,7 @@ def _load_adapter(adapter_file: Path, manifest: ProviderManifest) -> BaseAdapter
 
 
 class ProviderRegistry:
-    """Discovers packaged built-in providers and binds keys/base_urls from config.toml."""
+    """Discovers packaged built-in providers and binds keys, base_urls, and quota policies from config.toml."""
 
     def __init__(
         self,
@@ -52,12 +52,36 @@ class ProviderRegistry:
         builtin_dir: Path | None = None,
         config_keys: dict[str, str] | None = None,
         base_urls: dict[str, str] | None = None,
+        provider_policies: dict[str, Any] | None = None,
     ) -> None:
         self._adapters: dict[str, BaseAdapter] = {}
         self._builtin_dir = builtin_dir or BUILTIN_DIR
         self._config_keys = config_keys if config_keys is not None else {}
         self._base_urls = base_urls if base_urls is not None else {}
+        self._provider_policies = provider_policies if provider_policies is not None else {}
         self.reload()
+
+    def _apply_policy(self, manifest: ProviderManifest) -> None:
+        policy = self._provider_policies.get(manifest.id)
+        if policy is None:
+            return
+        original_account = manifest.quota.account
+        original_order = manifest.quota.consume_order
+        if getattr(policy, "free_quota", None) is not None:
+            manifest.quota.account = policy.free_quota
+            # If a previously paid-only provider (e.g. deepseek) is granted a free_quota by the user,
+            # default its consume_order to free_first unless the user explicitly configured consume_order.
+            if (
+                getattr(policy, "consume_order", None) is None
+                and policy.free_quota
+                and not original_account
+                and original_order == "paid_first"
+            ):
+                manifest.quota.consume_order = "free_first"
+        if getattr(policy, "anonymous_quota", None) is not None:
+            manifest.quota.anonymous = policy.anonymous_quota
+        if getattr(policy, "consume_order", None) is not None:
+            manifest.quota.consume_order = policy.consume_order
 
     def reload(self) -> None:
         self._adapters.clear()
@@ -68,6 +92,7 @@ class ProviderRegistry:
             manifest.auth.bind_keys(manifest.id, self._config_keys)
             if manifest.id in self._base_urls:
                 manifest.base_url = self._base_urls[manifest.id].rstrip("/")
+            self._apply_policy(manifest)
             adapter_file = manifest_file.parent / "adapter.py"
             if not adapter_file.is_file():
                 raise RuntimeError(f"Built-in provider '{manifest.id}' is missing adapter.py")
@@ -76,6 +101,7 @@ class ProviderRegistry:
     def register(self, adapter: BaseAdapter) -> None:
         """Programmatic registration hook (useful for tests)."""
         adapter.manifest.auth.bind_keys(adapter.id, self._config_keys)
+        self._apply_policy(adapter.manifest)
         self._adapters[adapter.id] = adapter
 
     def get(self, provider_id: str) -> BaseAdapter | None:
@@ -96,6 +122,8 @@ class ProviderRegistry:
         provider_priority: list[str] | None = None,
         enabled_only: bool = False,
         health_lookup: Any = None,
+        allow_paid_lookup: Any = None,
+        quota_lookup: Any = None,
     ) -> list[dict[str, Any]]:
         disabled = disabled_providers or set()
         adapters = self.all_adapters()
@@ -116,5 +144,14 @@ class ProviderRegistry:
             if region and m.region != region.lower():
                 continue
             health = health_lookup(m.id) if callable(health_lookup) else None
-            out.append(m.to_summary(enabled=is_enabled, health=health))
+            allow_paid = allow_paid_lookup(m.id) if callable(allow_paid_lookup) else None
+            quota_status = quota_lookup(m) if callable(quota_lookup) else None
+            out.append(
+                m.to_summary(
+                    enabled=is_enabled,
+                    health=health,
+                    allow_paid=allow_paid,
+                    quota_status=quota_status,
+                )
+            )
         return out

@@ -16,6 +16,7 @@ from searchmux.core.config import (
     write_credential_key,
 )
 from searchmux.core.models import ExitCode
+from searchmux.core.pricing import get_quota_status
 
 
 def register_config_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -230,9 +231,13 @@ def handle_config_set_priority(args: argparse.Namespace, ctx: RuntimeContext) ->
 
 def handle_config_show(_args: argparse.Namespace, ctx: RuntimeContext) -> None:
     keys_status = []
+    provider_policies = []
     for adapter in ctx.registry.all_adapters():
         m = adapter.manifest
         key_val = m.auth.api_key()
+        effective_allow_paid = ctx.config.is_paid_allowed(m.id)
+        policy = ctx.config.providers.get(m.id)
+        q_status = get_quota_status(m, store=ctx.store, allow_paid=effective_allow_paid)
         keys_status.append(
             {
                 "provider": m.id,
@@ -241,6 +246,23 @@ def handle_config_show(_args: argparse.Namespace, ctx: RuntimeContext) -> None:
                 "has_key": bool(key_val),
                 "masked": mask_secret(key_val) if key_val else None,
                 "supports_anonymous": m.auth.supports_anonymous(),
+            }
+        )
+        provider_policies.append(
+            {
+                "provider": m.id,
+                "currency": m.pricing.currency,
+                "free_quota": q_status["account"],
+                "anonymous_quota": q_status["anonymous"],
+                "period": q_status["period"],
+                "unit": q_status["unit"],
+                "limit": q_status["limit"],
+                "used": q_status["used"],
+                "remaining": q_status["remaining"],
+                "allow_paid": effective_allow_paid,
+                "allow_paid_override": policy.allow_paid if policy is not None else None,
+                "consume_order": q_status["consume_order"],
+                **({"warning": q_status["warning"]} if "warning" in q_status else {}),
             }
         )
 
@@ -258,7 +280,6 @@ def handle_config_show(_args: argparse.Namespace, ctx: RuntimeContext) -> None:
             "settings": {
                 "default_region": ctx.config.default_region,
                 "allow_paid": ctx.config.allow_paid,
-                "usd_to_cny": ctx.config.usd_to_cny,
                 "provider_priority": list(ctx.config.provider_priority),
                 "default_search_chain": list(ctx.config.default_search_chain),
                 "default_fetch_chain": list(ctx.config.default_fetch_chain),
@@ -266,6 +287,7 @@ def handle_config_show(_args: argparse.Namespace, ctx: RuntimeContext) -> None:
                 "fetch_cache_ttl_seconds": ctx.config.fetch_cache_ttl_seconds,
                 "doctor_cache_ttl_seconds": ctx.config.doctor_cache_ttl_seconds,
             },
+            "providers": provider_policies,
             "keys": keys_status,
         },
         exit_code=ExitCode.OK,

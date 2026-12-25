@@ -30,7 +30,7 @@ Connecting an AI agent to 5–6 web search and extraction APIs via separate MCP 
 
 - **Zero-install standalone Skill bundle**: Download a single release archive for Windows, macOS, or Linux — no Python, no `uv`, no `pip`, no `config init`. Unzip, optionally paste your API keys, and run.
 - **Keyed-first, free-first automatic routing**: Omit `-p` and `searchmux` honors custom `provider_priority` if configured, otherwise prioritizes configured keyed free quotas first (`keenable` → `exa` → `yuanbao` → `tavily` → `anysearch`, with non-Chinese queries automatically preferring global providers before `yuanbao`), then keyless free quotas (`keenable` → `tavily` → `anysearch`), with automatic failover on rate limits, timeouts, or upstream errors.
-- **Human-controlled paid gate**: Paid calls are blocked by default (`allow_paid = false` in `config.toml`, exit code `5`). Agents cannot override billing via CLI flags.
+- **Human-controlled quotas & paid gate**: Configure each provider's free quota (`/day` or `/month`, by count/credits or native currency such as `10 USD/month` / `50 CNY/month`) and post-quota `allow_paid` toggle under `[providers.<id>]` in `config.toml` (falling back to global `allow_paid = false`). Blocked paid calls are stopped pre-flight (exit code `5`); agents cannot override billing via CLI flags.
 - **Self-bound & secure**: The executable automatically binds `config.toml`, isolated `credentials.toml` (zero env vars), and `state.db` in its own folder, scrubs secrets from all output, and blocks private/loopback SSRF on `fetch`.
 
 ---

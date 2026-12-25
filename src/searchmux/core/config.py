@@ -19,8 +19,7 @@ CONFIG_TEMPLATE = """\
 # searchmux 非敏感配置文件（Agent 可安全读取；密钥请单独放在同目录 credentials.toml 中）
 
 default_region = "auto"          # "auto" | "cn" | "global"
-allow_paid = false               # 是否允许使用付费调用（false = 仅走免费/免费额度；设为 true 后可用付费源）
-usd_to_cny = 7.2                 # 币种换算汇率（用于多付费源按低价排序）
+allow_paid = false               # 全局默认付费开关（false = 免费额度用完即停；可在下方 [providers.<id>] 按服务单独覆盖）
 # state_db = "./state.db"        # 可选：本地账本与缓存库路径（相对路径相对本目录解析）
 
 fetch_cache_ttl_seconds = 3600   # URL 抓取缓存有效期（秒）
@@ -29,13 +28,51 @@ circuit_breaker_threshold = 3    # 连续可重试失败次数达到阈值后熔
 circuit_breaker_seconds = 300    # 熔断持续时长（秒）
 chain_deadline_seconds = 35.0    # 单次命令总墙钟超时预算（秒）
 
-# 可选：自定义服务商优先级（按从高到低排列，同时作用于 search 与 fetch；留空则按「带 Key 免费优先 → 无 Key 免费 → 付费低价兜底」）
+# 可选：自定义服务商优先级（按从高到低排列，同时作用于 search 与 fetch；留空则按「带 Key 免费优先 → 无 Key 免费 → 付费兜底」）
 # 也可用 `searchmux config set-priority keenable,exa,yuanbao,tavily,anysearch` 快捷设置
 # provider_priority = ["keenable", "exa", "yuanbao", "tavily", "anysearch", "deepseek"]
 # 可选：分别覆盖 search / fetch 回退链（优先级高于 provider_priority）
 # default_search_chain = ["keenable", "exa", "yuanbao", "tavily", "anysearch", "deepseek"]
 # default_fetch_chain = ["keenable", "exa", "tavily", "anysearch", "deepseek"]
 # disabled_providers = []          # 也可用 `searchmux config disable/enable <provider>` 快捷开关
+
+# ---------------------------------------------------------------------------
+# 各服务商免费额度与超额付费策略（支持按月 /month 与按天 /day；按金额计费直接标币种 USD / CNY）
+# - free_quota: 带 Key 免费额度（次数/积分如 "1000/day"、"2000/month"；金额如 "10 USD/month"、"50 CNY/month"；无免费额度填 ""）
+# - anonymous_quota: 可选，无 Key 免费额度（如 "20/day"、"1000/month"）
+# - allow_paid: 免费额度用完后是否继续付费（true / false；注释或省略则继承顶层 allow_paid）
+# - consume_order: 可选，"free_first"（先扣免费）或 "paid_first"（先扣付费包，如 AnySearch 购有 Pro 包）
+# ---------------------------------------------------------------------------
+
+[providers.keenable]
+free_quota = "100000/month"      # 官方默认 100,000 次/月（临时/隐私邮箱未绑卡为 1000/month）；超出 $0.004/次或页
+# allow_paid = false
+
+[providers.exa]
+free_quota = "10 USD/month"      # 官方默认 $10/月（每月 1 日重置，按 USD 扣减）；超出搜索 $0.004-$0.012、抓取 $0.001/页
+# allow_paid = false
+
+[providers.yuanbao]
+free_quota = "2000/month"        # 官方默认 2,000 次/月（自然月）；超出标准版 ¥0.02/次
+# allow_paid = false
+
+[providers.tavily]
+free_quota = "1000/month"        # 官方默认 1,000 credits/月（基础搜索 1cr、deep 2cr、抓取 0.2cr/页）；超出 $0.008/cr
+# allow_paid = false
+
+[providers.anysearch]
+free_quota = "1000/day"          # 官方默认 1,000 次/天（按天算，00:00 UTC 重置；认证账号可改为 "2000/day"）；超出 $0.003/次
+anonymous_quota = "20/day"       # 无 Key 默认 20 次/天
+# allow_paid = false
+# consume_order = "free_first"   # 若账号购有 Pro 预付费包且上游优先扣 Pro，可改为 "paid_first"
+
+[providers.context7]
+free_quota = "1000/month"        # 官方默认 1,000 次/月（仅官方文档，需 -p context7）；超出 $0.005/次
+# allow_paid = false
+
+[providers.deepseek]
+free_quota = ""                  # 官方无免费额度（纯付费：¥0.005/次，即 5 元/千次）
+# allow_paid = false             # 如需仅对 DeepSeek 开放付费调用，取消注释并设为 true
 
 [base_urls]
 # 可选：覆盖内置厂商的 API 根地址（例如自建中转）
@@ -78,6 +115,16 @@ def resolve_config_dir(explicit: Path | None = None) -> Path:
 
 
 @dataclass(slots=True)
+class ProviderPolicyConfig:
+    """Per-provider quota & paid-overage policy overrides loaded from [providers.<id>]."""
+
+    free_quota: str | None = None        # None = inherit manifest default; "" = zero free quota
+    anonymous_quota: str | None = None   # None = inherit manifest default; "" = clear anonymous cap
+    allow_paid: bool | None = None       # None = inherit global allow_paid; True/False = override
+    consume_order: str | None = None     # None = inherit manifest default ("free_first" | "paid_first")
+
+
+@dataclass(slots=True)
 class AppConfig:
     config_dir: Path = field(default_factory=lambda: Path.cwd().resolve())
     state_db: Path | None = None
@@ -94,6 +141,7 @@ class AppConfig:
     default_search_chain: list[str] = field(default_factory=list)
     default_fetch_chain: list[str] = field(default_factory=list)
     disabled_providers: set[str] = field(default_factory=set)
+    providers: dict[str, ProviderPolicyConfig] = field(default_factory=dict)
     keys: dict[str, str] = field(default_factory=dict)
     base_urls: dict[str, str] = field(default_factory=dict)
 
@@ -110,6 +158,13 @@ class AppConfig:
         if self.state_db is not None:
             return self.state_db
         return self.config_dir / "state.db"
+
+    def is_paid_allowed(self, provider_id: str) -> bool:
+        """Return effective allow_paid for `provider_id` (per-provider override wins over global)."""
+        policy = self.providers.get(provider_id.strip().lower())
+        if policy is not None and policy.allow_paid is not None:
+            return policy.allow_paid
+        return self.allow_paid
 
     def all_secret_values(self) -> list[str]:
         vals = {v for v in self.keys.values() if len(v) >= 6}
@@ -148,6 +203,56 @@ def _extract_str_table(raw: dict[str, Any], table_name: str) -> dict[str, str]:
         val = str(v).strip() if v is not None else ""
         if key and val:
             out[key] = val
+    return out
+
+
+def _normalize_quota_override(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return "" if float(value) <= 0.0 else str(value)
+    text = str(value).strip()
+    if text in ("", "0", "0.0", "none", "null"):
+        return ""
+    return text
+
+
+def _extract_provider_policies(raw: dict[str, Any]) -> dict[str, ProviderPolicyConfig]:
+    tbl = raw.get("providers")
+    if not isinstance(tbl, dict):
+        return {}
+    out: dict[str, ProviderPolicyConfig] = {}
+    for k, v in tbl.items():
+        pid = str(k).strip().lower()
+        if not pid or not isinstance(v, dict):
+            continue
+        free_quota: str | None = None
+        if "free_quota" in v:
+            free_quota = _normalize_quota_override(v["free_quota"])
+        elif "account_quota" in v:
+            free_quota = _normalize_quota_override(v["account_quota"])
+
+        anonymous_quota: str | None = None
+        if "anonymous_quota" in v:
+            anonymous_quota = _normalize_quota_override(v["anonymous_quota"])
+
+        allow_paid: bool | None = None
+        if "allow_paid" in v and isinstance(v["allow_paid"], bool):
+            allow_paid = v["allow_paid"]
+
+        consume_order: str | None = None
+        if "consume_order" in v and v["consume_order"] is not None:
+            co = str(v["consume_order"]).strip().lower()
+            if co in ("free_first", "paid_first"):
+                consume_order = co
+
+        if any(x is not None for x in (free_quota, anonymous_quota, allow_paid, consume_order)):
+            out[pid] = ProviderPolicyConfig(
+                free_quota=free_quota,
+                anonymous_quota=anonymous_quota,
+                allow_paid=allow_paid,
+                consume_order=consume_order,
+            )
     return out
 
 
@@ -347,6 +452,7 @@ def load_config(config_dir: Path | None = None) -> AppConfig:
         cfg.disabled_providers = {str(x).strip().lower() for x in raw["disabled_providers"] if str(x).strip()}
 
     cfg.base_urls = {k: v.rstrip("/") for k, v in _extract_str_table(raw, "base_urls").items()}
+    cfg.providers = _extract_provider_policies(raw)
 
     # Keys are loaded EXCLUSIVELY from credentials.toml (never from config.toml or env vars)
     cred_raw = _load_toml_dict(cfg.credentials_file)

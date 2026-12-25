@@ -34,7 +34,11 @@ def build_runtime(
     client_factory: HttpClientFactory | None = None,
 ) -> RuntimeContext:
     cfg = config or load_config(config_path)
-    reg = registry or ProviderRegistry(config_keys=cfg.keys, base_urls=cfg.base_urls)
+    reg = registry or ProviderRegistry(
+        config_keys=cfg.keys,
+        base_urls=cfg.base_urls,
+        provider_policies=cfg.providers,
+    )
     st = store or StateStore(cfg.db_path)
     cf = client_factory or HttpClientFactory()
     router = SearchRouter(registry=reg, store=st, config=cfg, client_factory=cf)

@@ -97,6 +97,7 @@ class StateStore:
                     cost_currency TEXT NOT NULL,
                     estimated INTEGER NOT NULL DEFAULT 1,
                     quota_units REAL NOT NULL DEFAULT 1.0,
+                    quota_unit TEXT NOT NULL DEFAULT '',
                     target TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_usage_provider_ts
@@ -132,10 +133,12 @@ class StateStore:
                 );
                 """
             )
-            # Transparent migration for existing SQLite databases created before quota_units / meta_json existed
+            # Transparent migration for existing SQLite databases created before quota_units / quota_unit / meta_json existed
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(usage_ledger)").fetchall()}
             if "quota_units" not in cols:
                 conn.execute("ALTER TABLE usage_ledger ADD COLUMN quota_units REAL NOT NULL DEFAULT 1.0")
+            if "quota_unit" not in cols:
+                conn.execute("ALTER TABLE usage_ledger ADD COLUMN quota_unit TEXT NOT NULL DEFAULT ''")
             fcols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(fetch_cache)").fetchall()}
             if "meta_json" not in fcols:
                 conn.execute("ALTER TABLE fetch_cache ADD COLUMN meta_json TEXT")
@@ -153,6 +156,7 @@ class StateStore:
         cost_currency: str,
         estimated: bool = True,
         quota_units: float = 1.0,
+        quota_unit: str = "",
         target: str = "",
         ts: float | None = None,
     ) -> None:
@@ -161,8 +165,8 @@ class StateStore:
             conn.execute(
                 """
                 INSERT INTO usage_ledger
-                    (ts, provider, op, mode, ok, latency_ms, cost_amount, cost_currency, estimated, quota_units, target)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (ts, provider, op, mode, ok, latency_ms, cost_amount, cost_currency, estimated, quota_units, quota_unit, target)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     now,
@@ -175,6 +179,7 @@ class StateStore:
                     cost_currency,
                     1 if estimated else 0,
                     float(quota_units) if ok else 0.0,
+                    str(quota_unit or ""),
                     target[:256],
                 ),
             )
@@ -214,28 +219,27 @@ class StateStore:
         *,
         period: str,
         mode: str | None = None,
+        quota_unit: str | None = None,
+        include_legacy_empty: bool = True,
         now: float | None = None,
     ) -> float:
-        """Sum consumed quota units (requests or credits) within the current UTC calendar day/month."""
+        """Sum consumed quota units (requests, credits, or native currency) within the current UTC calendar day/month."""
         ts = time.time() if now is None else now
         since = _calendar_period_start(period, ts)
-        with self._connect() as conn:
-            if mode:
-                row = conn.execute(
-                    """
-                    SELECT COALESCE(SUM(quota_units), 0.0) AS units FROM usage_ledger
-                    WHERE provider = ? AND mode = ? AND ok = 1 AND ts >= ?
-                    """,
-                    (provider, mode, since),
-                ).fetchone()
+        clauses = ["provider = ?", "ok = 1", "ts >= ?"]
+        params: list[Any] = [provider, since]
+        if mode:
+            clauses.append("mode = ?")
+            params.append(mode)
+        if quota_unit:
+            if include_legacy_empty:
+                clauses.append("(quota_unit = ? OR quota_unit = '')")
             else:
-                row = conn.execute(
-                    """
-                    SELECT COALESCE(SUM(quota_units), 0.0) AS units FROM usage_ledger
-                    WHERE provider = ? AND ok = 1 AND ts >= ?
-                    """,
-                    (provider, since),
-                ).fetchone()
+                clauses.append("quota_unit = ?")
+            params.append(quota_unit)
+        sql = f"SELECT COALESCE(SUM(quota_units), 0.0) AS units FROM usage_ledger WHERE {' AND '.join(clauses)}"
+        with self._connect() as conn:
+            row = conn.execute(sql, params).fetchone()
         return float(row["units"]) if row and row["units"] is not None else 0.0
 
     def query_usage(
@@ -253,6 +257,7 @@ class StateStore:
                 op,
                 mode,
                 cost_currency,
+                quota_unit,
                 COUNT(*) AS calls,
                 SUM(ok) AS ok_calls,
                 ROUND(AVG(latency_ms), 1) AS avg_latency_ms,
@@ -265,7 +270,7 @@ class StateStore:
         if provider:
             sql += " AND provider = ?"
             params.append(provider.strip().lower())
-        sql += " GROUP BY provider, op, mode, cost_currency ORDER BY provider, op, mode"
+        sql += " GROUP BY provider, op, mode, cost_currency, quota_unit ORDER BY provider, op, mode, quota_unit"
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]

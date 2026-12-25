@@ -59,6 +59,7 @@ class QuotaSpec:
     account: str = ""
     consume_order: str = "free_first"  # free_first | paid_first
     overage: str = ""
+    default_account: str = ""
 
 
 @dataclass(slots=True)
@@ -135,8 +136,19 @@ class ProviderManifest:
         *,
         enabled: bool = True,
         health: dict[str, Any] | None = None,
+        allow_paid: bool | None = None,
+        quota_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return {
+        quota_payload: dict[str, Any] = (
+            dict(quota_status)
+            if quota_status is not None
+            else {
+                "anonymous": self.quota.anonymous or None,
+                "account": self.quota.account or None,
+                "consume_order": self.quota.consume_order,
+            }
+        )
+        summary: dict[str, Any] = {
             "id": self.id,
             "display_name": self.display_name,
             "enabled": enabled,
@@ -152,11 +164,7 @@ class ProviderManifest:
                 "has_key": bool(self.auth.api_key()),
                 "configured": self.auth.is_configured(),
             },
-            "quota": {
-                "anonymous": self.quota.anonymous or None,
-                "account": self.quota.account or None,
-                "consume_order": self.quota.consume_order,
-            },
+            "quota": quota_payload,
             "pricing": {
                 "currency": self.pricing.currency,
                 "unit": self.pricing.unit,
@@ -170,6 +178,9 @@ class ProviderManifest:
             "builtin": self.builtin,
             "health": health,
         }
+        if allow_paid is not None:
+            summary["allow_paid"] = allow_paid
+        return summary
 
 
 def _parse_tier(raw: dict[str, Any] | None) -> PricingTier:
@@ -234,11 +245,13 @@ def parse_manifest(data: dict[str, Any], *, source_path: Path | None = None, bui
     )
 
     raw_quota = data.get("quota") or {}
+    account_spec = str(raw_quota.get("account", "")).strip()
     quota = QuotaSpec(
         anonymous=str(raw_quota.get("anonymous", "")).strip(),
-        account=str(raw_quota.get("account", "")).strip(),
+        account=account_spec,
         consume_order=str(raw_quota.get("consume_order", "free_first")).strip().lower(),
         overage=str(raw_quota.get("overage", "")).strip(),
+        default_account=account_spec,
     )
 
     raw_pricing = data.get("pricing") or {}

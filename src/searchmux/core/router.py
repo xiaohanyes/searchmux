@@ -67,7 +67,13 @@ def _anonymous_quota_available(adapter: BaseAdapter, store: StateStore | None) -
     if parsed is None:
         return True
     limit_units, period = parsed
-    used_anon = store.sum_recent_quota_units(adapter.id, period=period, mode="anonymous")
+    anon_unit = adapter.manifest.pricing.unit or "request"
+    used_anon = store.sum_recent_quota_units(
+        adapter.id,
+        period=period,
+        mode="anonymous",
+        quota_unit=anon_unit,
+    )
     return used_anon < limit_units
 
 
@@ -161,7 +167,13 @@ def resolve_auth_mode(
                 parsed = parse_quota(adapter.manifest.quota.anonymous)
                 if parsed is not None:
                     limit_units, period = parsed
-                    used_anon = store.sum_recent_quota_units(adapter.id, period=period, mode="anonymous")
+                    anon_unit = adapter.manifest.pricing.unit or "request"
+                    used_anon = store.sum_recent_quota_units(
+                        adapter.id,
+                        period=period,
+                        mode="anonymous",
+                        quota_unit=anon_unit,
+                    )
                     if used_anon >= limit_units:
                         return "keyed", None
             return "anonymous", None
@@ -285,6 +297,12 @@ class SearchRouter:
             )
         return candidates, False, warnings
 
+    def _allow_paid_for(self, provider_id: str, *, prefer_free: bool, no_key: bool) -> bool:
+        """Resolve effective paid permission for a specific provider."""
+        if prefer_free or no_key:
+            return False
+        return self.config.is_paid_allowed(provider_id)
+
     def _resolve_mode_and_cost(
         self,
         adapter: BaseAdapter,
@@ -292,7 +310,7 @@ class SearchRouter:
         operation: str,
         no_key: bool,
         prefer_free: bool,
-        allow_paid: bool,
+        allow_paid: bool | None = None,
         is_auto: bool,
         results: int = 0,
         pages: int = 0,
@@ -300,6 +318,11 @@ class SearchRouter:
         op_name: str | None = None,
     ) -> tuple[str | None, str | None, CostInfo]:
         """Resolve auth mode and estimated cost, preferring free anonymous over paid keyed when applicable."""
+        effective_allow_paid = (
+            self._allow_paid_for(adapter.id, prefer_free=prefer_free, no_key=no_key)
+            if allow_paid is None
+            else allow_paid
+        )
         mode, skip_reason = resolve_auth_mode(
             adapter,
             no_key=no_key,
@@ -320,11 +343,11 @@ class SearchRouter:
             store=self.store,
         )
         # If keyed mode would cost money while anonymous free quota is still available,
-        # prefer free anonymous in auto mode or when paid calls are disabled.
+        # prefer free anonymous in auto mode or when paid calls are disabled for this provider.
         if (
             mode == "keyed"
             and cost.amount > 0.0
-            and (is_auto or not allow_paid)
+            and (is_auto or not effective_allow_paid)
             and adapter.manifest.pricing.anonymous_free
             and _anonymous_quota_available(adapter, self.store)
         ):
@@ -349,7 +372,6 @@ class SearchRouter:
         operation: str,
         no_key: bool,
         prefer_free: bool,
-        allow_paid: bool,
         results: int = 0,
         pages: int = 0,
         quality: str = "balanced",
@@ -357,16 +379,17 @@ class SearchRouter:
         lang: str | None = None,
         region: str | None = None,
     ) -> list[BaseAdapter]:
-        """Order auto-mode candidates: keyed free first, then anonymous free, then paid cheapest-first."""
+        """Order auto-mode candidates: keyed free first, then anonymous free, then allowed paid cheapest-first."""
         demote_cn = operation == "search" and _is_non_zh_query(query, lang, region)
         scored: list[tuple[tuple[int, int, float, int, int], BaseAdapter]] = []
         for idx, adapter in enumerate(adapters):
+            provider_allow_paid = self._allow_paid_for(adapter.id, prefer_free=prefer_free, no_key=no_key)
             mode, _skip, cost = self._resolve_mode_and_cost(
                 adapter,
                 operation=operation,
                 no_key=no_key,
                 prefer_free=prefer_free,
-                allow_paid=allow_paid,
+                allow_paid=provider_allow_paid,
                 is_auto=True,
                 results=results,
                 pages=pages,
@@ -381,8 +404,9 @@ class SearchRouter:
                 lang_penalty = 1 if (demote_cn and adapter.manifest.region == "cn") else 0
                 rank = (tier, lang_penalty, 0.0, adapter.manifest.priority, idx)
             else:
+                paid_blocked = 0 if provider_allow_paid else 1
                 usd_cost = convert_currency(cost.amount, cost.currency, "USD", usd_to_cny=self.config.usd_to_cny)
-                rank = (2, 0, round(usd_cost, 6), adapter.manifest.priority, idx)
+                rank = (2, paid_blocked, round(usd_cost, 6), adapter.manifest.priority, idx)
             scored.append((rank, adapter))
         scored.sort(key=lambda pair: pair[0])
         return [adapter for _, adapter in scored]
@@ -395,7 +419,6 @@ class SearchRouter:
         operation: str,
         no_key: bool,
         prefer_free: bool,
-        allow_paid: bool,
         results: int = 0,
         pages: int = 0,
         quality: str = "balanced",
@@ -416,7 +439,6 @@ class SearchRouter:
                 operation=operation,
                 no_key=no_key,
                 prefer_free=prefer_free,
-                allow_paid=allow_paid,
                 results=results,
                 pages=pages,
                 quality=quality,
@@ -433,7 +455,6 @@ class SearchRouter:
                 operation=operation,
                 no_key=no_key,
                 prefer_free=prefer_free,
-                allow_paid=allow_paid,
                 results=results,
                 pages=pages,
                 quality=quality,
@@ -451,7 +472,6 @@ class SearchRouter:
             raise InputError("--limit must be >= 1")
 
         is_auto = not req.use and not req.chain
-        allow_paid = self.config.allow_paid and not req.prefer_free and not req.no_key
         adapters, is_pin, warnings = self.resolve_chain(
             "search",
             use=req.use,
@@ -465,7 +485,6 @@ class SearchRouter:
                 operation="search",
                 no_key=req.no_key,
                 prefer_free=req.prefer_free,
-                allow_paid=allow_paid,
                 results=req.limit,
                 quality=req.quality,
                 query=req.query,
@@ -473,8 +492,8 @@ class SearchRouter:
                 region=req.region,
             )
         if req.fanout and not is_pin and len(adapters) > 1:
-            return self._search_fanout(req, adapters, warnings, is_auto=is_auto, allow_paid=allow_paid)
-        return self._search_single_chain(req, adapters, is_pin=is_pin, is_auto=is_auto, allow_paid=allow_paid, warnings=warnings)
+            return self._search_fanout(req, adapters, warnings, is_auto=is_auto)
+        return self._search_single_chain(req, adapters, is_pin=is_pin, is_auto=is_auto, warnings=warnings)
 
     def _search_single_chain(
         self,
@@ -483,7 +502,6 @@ class SearchRouter:
         *,
         is_pin: bool,
         is_auto: bool = False,
-        allow_paid: bool = False,
         warnings: list[str],
     ) -> SearchResponse:
         budget_timer = TimeBudget(self.config.chain_deadline_seconds)
@@ -503,12 +521,13 @@ class SearchRouter:
                 warnings.append(f"{pid}: skipped (circuit breaker open)")
                 continue
 
+            provider_allow_paid = self._allow_paid_for(pid, prefer_free=req.prefer_free, no_key=req.no_key)
             mode, skip_reason, cost = self._resolve_mode_and_cost(
                 adapter,
                 operation="search",
                 no_key=req.no_key,
                 prefer_free=req.prefer_free,
-                allow_paid=allow_paid,
+                allow_paid=provider_allow_paid,
                 is_auto=is_auto,
                 results=req.limit,
                 quality=req.quality,
@@ -534,7 +553,7 @@ class SearchRouter:
                 check_paid_allowed(
                     cost,
                     provider=pid,
-                    allow_paid=allow_paid,
+                    allow_paid=provider_allow_paid,
                     free_only=req.prefer_free,
                 )
             except PaidNotAllowedError as exc:
@@ -587,6 +606,7 @@ class SearchRouter:
                     cost_currency=cost.currency,
                     estimated=cost.estimated,
                     quota_units=cost.quota_units,
+                    quota_unit=cost.quota_unit,
                     target=req.query,
                 )
 
@@ -648,6 +668,7 @@ class SearchRouter:
                     cost_amount=0.0,
                     cost_currency=cost.currency,
                     estimated=True,
+                    quota_unit=cost.quota_unit,
                     target=req.query,
                 )
                 if exc.fallback_eligible:
@@ -727,7 +748,6 @@ class SearchRouter:
         warnings: list[str],
         *,
         is_auto: bool = False,
-        allow_paid: bool = False,
     ) -> SearchResponse:
         """Explicit opt-in parallel search across eligible providers with URL dedup."""
         budget_timer = TimeBudget(self.config.chain_deadline_seconds)
@@ -741,12 +761,13 @@ class SearchRouter:
             if self.store.is_circuit_open(pid, channel):
                 attempts.append(AttemptRecord(provider=pid, outcome="skipped:circuit_open"))
                 continue
+            provider_allow_paid = self._allow_paid_for(pid, prefer_free=req.prefer_free, no_key=req.no_key)
             mode, skip_reason, cost = self._resolve_mode_and_cost(
                 adapter,
                 operation="search",
                 no_key=req.no_key,
                 prefer_free=req.prefer_free,
-                allow_paid=allow_paid,
+                allow_paid=provider_allow_paid,
                 is_auto=is_auto,
                 results=req.limit,
                 quality=req.quality,
@@ -758,7 +779,7 @@ class SearchRouter:
                 check_paid_allowed(
                     cost,
                     provider=pid,
-                    allow_paid=allow_paid,
+                    allow_paid=provider_allow_paid,
                     free_only=req.prefer_free,
                 )
             except PaidNotAllowedError as exc:
@@ -841,6 +862,7 @@ class SearchRouter:
                     cost_amount=cost.amount,
                     cost_currency=cost.currency,
                     quota_units=cost.quota_units,
+                    quota_unit=cost.quota_unit,
                     target=req.query,
                 )
                 ok_providers.append(pid)
@@ -887,6 +909,7 @@ class SearchRouter:
                     cost_amount=0.0,
                     cost_currency=cost.currency,
                     quota_units=0.0,
+                    quota_unit=cost.quota_unit,
                     target=req.query,
                 )
                 if exc.fallback_eligible:
@@ -974,7 +997,6 @@ class SearchRouter:
         check_fetch_url(url, allow_private=req.allow_private, dns_timeout=self.config.dns_timeout_seconds)
 
         is_auto = not req.use and not req.chain
-        allow_paid = self.config.allow_paid and not req.prefer_free and not req.no_key
         adapters, is_pin, warnings = self.resolve_chain(
             "fetch",
             use=req.use,
@@ -987,7 +1009,6 @@ class SearchRouter:
                 operation="fetch",
                 no_key=req.no_key,
                 prefer_free=req.prefer_free,
-                allow_paid=allow_paid,
                 pages=1,
             )
 
@@ -1030,12 +1051,13 @@ class SearchRouter:
                 warnings.append(f"{pid}: skipped (circuit breaker open)")
                 continue
 
+            provider_allow_paid = self._allow_paid_for(pid, prefer_free=req.prefer_free, no_key=req.no_key)
             mode, skip_reason, cost = self._resolve_mode_and_cost(
                 adapter,
                 operation="fetch",
                 no_key=req.no_key,
                 prefer_free=req.prefer_free,
-                allow_paid=allow_paid,
+                allow_paid=provider_allow_paid,
                 is_auto=is_auto,
                 pages=1,
             )
@@ -1060,7 +1082,7 @@ class SearchRouter:
                 check_paid_allowed(
                     cost,
                     provider=pid,
-                    allow_paid=allow_paid,
+                    allow_paid=provider_allow_paid,
                     free_only=req.prefer_free,
                 )
             except PaidNotAllowedError as exc:
@@ -1141,6 +1163,7 @@ class SearchRouter:
                     cost_currency=cost.currency,
                     estimated=cost.estimated,
                     quota_units=cost.quota_units,
+                    quota_unit=cost.quota_unit,
                     target=url,
                 )
                 self.store.put_cached_fetch(
@@ -1189,6 +1212,7 @@ class SearchRouter:
                     latency_ms=call_ms,
                     cost_amount=0.0,
                     cost_currency=cost.currency,
+                    quota_unit=cost.quota_unit,
                     target=url,
                 )
                 if exc.fallback_eligible:
@@ -1268,7 +1292,6 @@ class SearchRouter:
 
         # Validate routing & disabled providers upfront before cache or network
         is_auto = not template.use and not template.chain
-        allow_paid = self.config.allow_paid and not template.prefer_free and not template.no_key
         adapters, is_pin, chain_warnings = self.resolve_chain("fetch", use=template.use, chain=template.chain)
 
         # Pre-flight SSRF check on every target before any network call
@@ -1316,13 +1339,17 @@ class SearchRouter:
                     operation="fetch",
                     no_key=template.no_key,
                     prefer_free=template.prefer_free,
-                    allow_paid=allow_paid,
                     pages=len(pending),
                 )
             channel = "direct" if template.direct else "proxy"
             for candidate in adapters:
                 if len(pending) <= 1 or budget_timer.expired():
                     break
+                candidate_allow_paid = self._allow_paid_for(
+                    candidate.id,
+                    prefer_free=template.prefer_free,
+                    no_key=template.no_key,
+                )
                 if not candidate.supports_batch_fetch():
                     # Preserve priority order: if the top eligible provider doesn't support native batch,
                     # fall through to concurrent single-URL fetch rather than skipping ahead of it.
@@ -1333,14 +1360,14 @@ class SearchRouter:
                         operation="fetch",
                         no_key=template.no_key,
                         prefer_free=template.prefer_free,
-                        allow_paid=allow_paid,
+                        allow_paid=candidate_allow_paid,
                         is_auto=is_auto,
                         pages=len(pending),
                     )
                     if (
                         not self.store.is_circuit_open(candidate.id, channel)
                         and c_mode is not None
-                        and (c_cost.amount <= 0.0 or (allow_paid and not template.prefer_free))
+                        and (c_cost.amount <= 0.0 or (candidate_allow_paid and not template.prefer_free))
                     ):
                         break
                     continue
@@ -1352,7 +1379,7 @@ class SearchRouter:
                     operation="fetch",
                     no_key=template.no_key,
                     prefer_free=template.prefer_free,
-                    allow_paid=allow_paid,
+                    allow_paid=candidate_allow_paid,
                     is_auto=is_auto,
                     pages=len(pending),
                 )
@@ -1364,7 +1391,7 @@ class SearchRouter:
                     check_paid_allowed(
                         batch_cost,
                         provider=candidate.id,
-                        allow_paid=allow_paid,
+                        allow_paid=candidate_allow_paid,
                         free_only=template.prefer_free,
                     )
                 except PaidNotAllowedError as exc:
@@ -1424,6 +1451,7 @@ class SearchRouter:
                         cost_amount=billed_amount,
                         cost_currency=batch_cost.currency,
                         quota_units=batch_cost.quota_units if ok_map else 0.0,
+                        quota_unit=batch_cost.quota_unit,
                         target=f"batch:{len(pending)}",
                     )
                     remaining_after_batch: list[str] = []
@@ -1534,6 +1562,7 @@ class SearchRouter:
                         cost_amount=0.0,
                         cost_currency=batch_cost.currency,
                         quota_units=0.0,
+                        quota_unit=batch_cost.quota_unit,
                         target=f"batch:{len(pending)}",
                     )
                     if exc.fallback_eligible:
@@ -1643,7 +1672,7 @@ class SearchRouter:
             available = ", ".join(adapter.manifest.ops) or "(none)"
             raise InputError(f"Provider '{pid}' does not support op '{op_name}' (supported: {available})")
 
-        allow_paid = self.config.allow_paid and not req.prefer_free and not req.no_key
+        provider_allow_paid = self._allow_paid_for(pid, prefer_free=req.prefer_free, no_key=req.no_key)
         mode, skip_reason = resolve_auth_mode(adapter, no_key=req.no_key, prefer_free=req.prefer_free, store=self.store)
         if mode is None:
             return OpResponse(
@@ -1669,7 +1698,7 @@ class SearchRouter:
             check_paid_allowed(
                 cost,
                 provider=pid,
-                allow_paid=allow_paid,
+                allow_paid=provider_allow_paid,
                 free_only=req.prefer_free,
             )
         except PaidNotAllowedError as exc:
@@ -1703,6 +1732,7 @@ class SearchRouter:
                 cost_amount=cost.amount,
                 cost_currency=cost.currency,
                 quota_units=cost.quota_units,
+                quota_unit=cost.quota_unit,
                 target=req.url or op_name,
             )
             return OpResponse(
@@ -1727,6 +1757,7 @@ class SearchRouter:
                 latency_ms=ms,
                 cost_amount=0.0,
                 cost_currency=cost.currency,
+                quota_unit=cost.quota_unit,
                 target=req.url or op_name,
             )
             exit_code = ExitCode.AUTH_OR_BALANCE if not exc.fallback_eligible else ExitCode.ALL_FAILED

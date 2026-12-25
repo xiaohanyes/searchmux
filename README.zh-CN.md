@@ -30,7 +30,7 @@
 
 - **零安装开箱即用**：直接从 GitHub Releases 下载对应系统的压缩包——**无需装 Python、无需 `uv`/`pip`、无需 `config init`**，解压后填上 Key（甚至不填也能先跑免费档）直接运行。
 - **带 Key 免费优先与可配优先级**：默认省略 `-p` 时，若 `config.toml` 配置了 `provider_priority` 则按配置顺序优先尝试；留空则自动优先使用已配置 Key 的免费额度（`keenable` → `exa` → `yuanbao` → `tavily` → `anysearch`，英文/非中文查询自动将国际源排在 `yuanbao` 之前），再回退到无 Key 免费源（`keenable` → `tavily` → `anysearch`），遇限流/超时/异常自动无感切换。
-- **人类掌控的付费开关**：默认 `allow_paid = false`（在 `config.toml` 中控制），所有付费调用发请求前直接拦截（退出码 `5`），Agent 无法通过命令行参数绕过。
+- **人类掌控的额度与付费开关**：可在 `config.toml` 的 `[providers.<id>]` 中按服务商独立配置免费额度（支持按天 `/day` 与按月 `/month`，按次数/积分或按原币种金额如 `10 USD/month`、`50 CNY/month`）及超额后是否继续付费（`allow_paid`，不写则继承全局默认 `false`）；未放行的付费调用在发请求前直接拦截（退出码 `5`），Agent 无法通过命令行绕过。
 - **自绑定与安全边界**：可执行程序自动绑定同目录下的 `config.toml`、隔离密钥文件 `credentials.toml`（零环境变量）与 `state.db`，自动对所有输出脱敏，且 `fetch` 默认拦截私网/回环防 SSRF。
 
 ---

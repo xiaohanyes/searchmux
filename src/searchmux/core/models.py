@@ -102,6 +102,7 @@ class CostInfo:
     estimated: bool = True
     catalog_amount: float | None = None
     quota_units: float = 1.0
+    quota_unit: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {

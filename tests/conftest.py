@@ -86,7 +86,11 @@ def make_runtime(
         cfg.base_urls.update({k: v.rstrip("/") for k, v in base_urls.items()})
     for k, v in (config_overrides or {}).items():
         setattr(cfg, k, v)
-    reg = ProviderRegistry(config_keys=cfg.keys, base_urls=cfg.base_urls)
+    reg = ProviderRegistry(
+        config_keys=cfg.keys,
+        base_urls=cfg.base_urls,
+        provider_policies=cfg.providers,
+    )
     store = StateStore(cfg.db_path)
     transport = MockTransport(handler) if handler is not None else None
     cf = HttpClientFactory(transport=transport)
